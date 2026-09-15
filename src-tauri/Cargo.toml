@@ -1,6 +1,6 @@
 [package]
 name = "gpu-tuner"
-version = "0.1.7"
+version = "0.1.8"
 description = "GPU Tuner"
 authors = ["oscar666123"]
 license = "MIT"
@@ -19,3 +19,4 @@ tauri = { version = "2", features = [] }
 
 [features]
 default = []
+test-harness = []

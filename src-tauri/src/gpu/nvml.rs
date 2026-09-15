@@ -58,7 +58,7 @@ pub struct Nvml {
 impl Nvml {
     pub fn new() -> Result<Self, String> {
         unsafe {
-            let lib = Library::new("nvml.dll").map_err(|error| {
+            let lib = crate::platform::load_driver("nvml.dll").map_err(|error| {
                 format!("nvml.dll was not found or could not be loaded: {error}")
             })?;
             let code = {
@@ -78,6 +78,99 @@ impl Nvml {
         }
     }
 
+    pub fn uuid(&self, index: u32) -> Result<String, String> {
+        let device = self.device(index)?;
+        unsafe {
+            let func: libloading::Symbol<
+                unsafe extern "C" fn(NvmlDevice, *mut c_char, c_uint) -> NvmlReturn,
+            > = self
+                .lib
+                .get(b"nvmlDeviceGetUUID\0")
+                .map_err(|e| e.to_string())?;
+            let mut buffer = [0 as c_char; 96];
+            self.check(
+                func(device, buffer.as_mut_ptr(), buffer.len() as u32),
+                "get GPU UUID",
+            )?;
+            Ok(c_string(buffer.as_ptr()))
+        }
+    }
+
+    pub fn resolve_uuid(&self, uuid: &str) -> Result<u32, String> {
+        if uuid.trim().is_empty() {
+            return Err(
+                "GPU UUID is required; select the device and save this profile again.".into(),
+            );
+        }
+        let uuid = std::ffi::CString::new(uuid).map_err(|_| "GPU UUID contains a NUL byte")?;
+        unsafe {
+            let get_handle: libloading::Symbol<
+                unsafe extern "C" fn(*const c_char, *mut NvmlDevice) -> NvmlReturn,
+            > = self
+                .lib
+                .get(b"nvmlDeviceGetHandleByUUID\0")
+                .map_err(|e| e.to_string())?;
+            let get_index: libloading::Symbol<
+                unsafe extern "C" fn(NvmlDevice, *mut u32) -> NvmlReturn,
+            > = self
+                .lib
+                .get(b"nvmlDeviceGetIndex\0")
+                .map_err(|e| e.to_string())?;
+            let mut device = ptr::null_mut();
+            self.check(get_handle(uuid.as_ptr(), &mut device), "resolve GPU UUID")?;
+            if device.is_null() {
+                return Err("Driver returned a null GPU handle".into());
+            }
+            let mut index = 0;
+            self.check(get_index(device, &mut index), "resolve GPU index")?;
+            Ok(index)
+        }
+    }
+
+    // NVAPI's bus query lacks a PCI domain. Refuse ambiguous buses instead of guessing.
+    pub fn unique_pci_bus(&self, index: u32) -> Result<u32, String> {
+        #[repr(C)]
+        #[derive(Default)]
+        struct PciInfo {
+            legacy: [c_char; 16],
+            domain: u32,
+            bus: u32,
+            device: u32,
+            device_id: u32,
+            subsystem_id: u32,
+            bus_id: [c_char; 32],
+        }
+        let read = |i| -> Result<PciInfo, String> {
+            let device = self.device(i)?;
+            unsafe {
+                let func: libloading::Symbol<
+                    unsafe extern "C" fn(NvmlDevice, *mut PciInfo) -> NvmlReturn,
+                > = self
+                    .lib
+                    .get(b"nvmlDeviceGetPciInfo_v3\0")
+                    .map_err(|e| e.to_string())?;
+                let mut info = PciInfo::default();
+                self.check(func(device, &mut info), "get PCI identity")?;
+                Ok(info)
+            }
+        };
+        let target = read(index)?;
+        let mut matches = 0;
+        for i in 0..self.device_count()? {
+            if read(i)?.bus == target.bus {
+                matches += 1;
+            }
+        }
+        if target.domain != 0 || matches != 1 {
+            return Err("GPU PCI bus cannot be mapped uniquely to NVAPI".into());
+        }
+        Ok(target.bus)
+    }
+
+    pub fn temperature_by_index(&self, index: u32) -> Result<u32, String> {
+        self.temperature(self.device(index)?)
+    }
+
     pub fn gpu_list(&self) -> Result<Vec<GPUInfo>, String> {
         let count = self.device_count()?;
         (0..count).map(|index| self.gpu_info(index)).collect()
@@ -92,6 +185,7 @@ impl Nvml {
         let memory = self.memory_info(device)?;
         Ok(GPUInfo {
             index,
+            uuid: self.uuid(index)?,
             name,
             driver_version,
             memory_total_mb: bytes_to_mb(memory.total),
@@ -347,19 +441,6 @@ impl Nvml {
                         format!("{new_error}; legacy memory offset failed: {legacy_error}")
                     })
             })
-    }
-
-    pub fn reset_clock_offsets(&self, index: u32) -> Result<(), String> {
-        let core_result = self.set_core_clock_offset(index, 0);
-        let memory_result = self.set_memory_clock_offset(index, 0);
-        match (core_result, memory_result) {
-            (Ok(_), Ok(_)) => Ok(()),
-            (Err(core), Ok(_)) => Err(format!("Core offset reset failed: {core}")),
-            (Ok(_), Err(memory)) => Err(format!("Memory offset reset failed: {memory}")),
-            (Err(core), Err(memory)) => Err(format!(
-                "Core offset reset failed: {core}; memory offset reset failed: {memory}"
-            )),
-        }
     }
 
     pub fn set_power_limit(&self, index: u32, watts: f64) -> Result<(), String> {
@@ -694,7 +775,7 @@ impl Nvml {
             Ok(())
         } else {
             Err(format!(
-                "{action} failed: {}",
+                "NVML[{code}] {action} failed: {}",
                 error_string(&self.lib, code)
             ))
         }

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GPUInfo {
     pub index: u32,
+    pub uuid: String,
     pub name: String,
     pub driver_version: String,
     pub memory_total_mb: u64,
@@ -61,6 +62,7 @@ pub struct GpuCapabilities {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TuningCommand {
+    pub gpu_uuid: String,
     pub gpu_index: u32,
     pub power_limit_watts: Option<f64>,
     pub core_clock_mhz: Option<u32>,
@@ -69,8 +71,9 @@ pub struct TuningCommand {
     pub memory_clock_offset_mhz: Option<i32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TuningResult {
+    pub reset_items: Vec<ResetItem>,
     pub success: bool,
     pub applied_power_limit: bool,
     pub applied_core_clock: bool,
@@ -78,4 +81,18 @@ pub struct TuningResult {
     pub applied_core_clock_offset: bool,
     pub applied_memory_clock_offset: bool,
     pub messages: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetStatus {
+    Success,
+    Failed,
+    Skipped,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResetItem {
+    pub setting: String,
+    pub status: ResetStatus,
+    pub message: String,
 }

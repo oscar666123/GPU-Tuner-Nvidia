@@ -9,13 +9,15 @@ interface LogsProps {
 
 export default function Logs({ onNotify }: LogsProps) {
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(false);
 
-  const refresh = async () => {
+  const refresh = async (nextOffset = 0) => {
     setLoading(true);
     try {
-      const items = await api.getLogs();
+      const items = await api.getLogs(nextOffset);
       setLogs(items);
+      setOffset(nextOffset);
     } catch (err) {
       onNotify({ tone: "error", message: String(err) });
     } finally {
@@ -32,6 +34,7 @@ export default function Logs({ onNotify }: LogsProps) {
     try {
       await api.clearLogs();
       setLogs([]);
+      setOffset(0);
       onNotify({ tone: "success", message: "Logs cleared" });
     } catch (err) {
       onNotify({ tone: "error", message: String(err) });
@@ -48,9 +51,11 @@ export default function Logs({ onNotify }: LogsProps) {
           <h2>Logs</h2>
         </div>
         <div className="actions compact">
-          <button className="button subtle" type="button" onClick={refresh} disabled={loading}>
+          <button className="button subtle" type="button" onClick={() => refresh()} disabled={loading}>
             Refresh
           </button>
+          <button className="button subtle" type="button" onClick={() => refresh(Math.max(0, offset - 200))} disabled={loading || offset === 0}>Newer</button>
+          <button className="button subtle" type="button" onClick={() => refresh(offset + 200)} disabled={loading || logs.length < 200}>Older</button>
           <button className="button danger" type="button" onClick={clear} disabled={loading}>
             Clear
           </button>

@@ -2,6 +2,7 @@ export type CapabilityState = "supported" | "unsupported" | "requires admin" | "
 
 export interface GPUInfo {
   index: number;
+  uuid: string;
   name: string;
   driver_version: string;
   memory_total_mb: number;
@@ -44,6 +45,7 @@ export interface GpuCapabilities {
 }
 
 export interface TuningCommand {
+  gpu_uuid: string;
   gpu_index: number;
   power_limit_watts: number | null;
   core_clock_mhz: number | null;
@@ -53,6 +55,7 @@ export interface TuningCommand {
 }
 
 export interface TuningResult {
+  reset_items: Array<{ setting: string; status: "success" | "failed" | "skipped"; message: string }>;
   success: boolean;
   applied_power_limit: boolean;
   applied_core_clock: boolean;
@@ -63,6 +66,7 @@ export interface TuningResult {
 }
 
 export interface Profile {
+  gpu_uuid: string | null;
   name: string;
   gpu_index: number;
   power_limit_watts: number | null;

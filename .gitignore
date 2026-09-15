@@ -7,3 +7,5 @@ src-tauri/gen/
 *.tmp
 .DS_Store
 Thumbs.db
+
+.npm-test-cache/

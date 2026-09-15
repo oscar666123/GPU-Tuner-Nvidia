@@ -72,3 +72,7 @@ GPU tuning can cause instability, driver resets, application crashes, or a tempo
 ## Author
 
 Created by **oscar666123**.
+
+## Validation
+
+See [repair and validation notes](TESTING.zh-CN.md) for test commands, UUID profile migration, thermal monitoring scope, and remaining dependency advisories.

@@ -1,6 +1,7 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -8,6 +9,8 @@ use std::sync::Mutex;
 pub struct Profile {
     pub name: String,
     pub gpu_index: u32,
+    #[serde(default)]
+    pub gpu_uuid: Option<String>,
     pub power_limit_watts: Option<f64>,
     pub core_clock_mhz: Option<u32>,
     pub memory_clock_mhz: Option<u32>,
@@ -110,11 +113,69 @@ impl ProfileStore {
         }
         let content = serde_json::to_string_pretty(profiles)
             .map_err(|error| format!("Failed to serialize profiles: {error}"))?;
-        fs::write(&self.path, content).map_err(|error| {
+        atomic_write(&self.path, content.as_bytes()).map_err(|error| {
             format!(
                 "Failed to write profiles file {}: {error}",
                 self.path.display()
             )
         })
+    }
+}
+
+fn atomic_write(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let temp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let outcome = (|| {
+        file.write_all(content)?;
+        file.sync_all()?;
+        drop(file);
+        crate::platform::replace_file(&temp, path)
+    })();
+    if outcome.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn replaces_existing_and_preserves_on_failure() {
+        let dir = std::env::temp_dir().join(format!("gpu-profile-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.json");
+        atomic_write(&path, b"old").unwrap();
+        atomic_write(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        // An open handle with no sharing makes Windows reject replacement.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap();
+            assert!(atomic_write(&path, b"broken").is_err());
+            drop(held);
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn old_profiles_load_with_missing_uuid() {
+        let json = r#"{"name":"old","gpu_index":0,"created_at":"","updated_at":""}"#;
+        let profile: Profile = serde_json::from_str(json).unwrap();
+        assert!(profile.gpu_uuid.is_none());
     }
 }

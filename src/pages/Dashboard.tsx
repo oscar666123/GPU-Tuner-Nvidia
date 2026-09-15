@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import StatCard from "../components/StatCard";
 import { api } from "../lib/api";
@@ -25,10 +25,11 @@ export default function Dashboard({
   const [telemetry, setTelemetry] = useState<GpuTelemetry | null>(null);
   const [history, setHistory] = useState<Array<GpuTelemetry & { time: string }>>([]);
   const [error, setError] = useState<string | null>(null);
-  const lastSafetyResetAt = useRef(0);
+
 
   useEffect(() => {
     let active = true;
+    let timer: number | undefined;
     const refresh = async () => {
       if (gpus.length === 0) return;
       try {
@@ -38,25 +39,19 @@ export default function Dashboard({
         setTelemetry(next);
         setHistory((items) => [...items.slice(-59), { ...next, time }]);
         setError(null);
-        const now = Date.now();
-        if (next.temperature_c >= safetyThreshold && now - lastSafetyResetAt.current > 30_000) {
-          lastSafetyResetAt.current = now;
-          const result = await api.resetGpuSettings(gpuIndex);
-          onNotify({
-            tone: result.success ? "success" : "error",
-            message: result.messages.join("; ")
-          });
-        }
+
       } catch (err) {
         if (active) setError(String(err));
+      } finally {
+        if (active) timer = window.setTimeout(refresh, 1000);
       }
     };
 
     refresh();
-    const interval = window.setInterval(refresh, 1000);
+
     return () => {
       active = false;
-      window.clearInterval(interval);
+      window.clearTimeout(timer);
     };
   }, [gpuIndex, gpus.length, onNotify, safetyThreshold]);
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, Gauge, ListChecks, Settings2, ShieldCheck } from "lucide-react";
 import Layout, { type NavItem } from "./components/Layout";
 import Toast, { type ToastState } from "./components/Toast";
@@ -8,6 +8,7 @@ import Profiles from "./pages/Profiles";
 import Safety from "./pages/Safety";
 import Logs from "./pages/Logs";
 import { api } from "./lib/api";
+import { parseThreshold, startThermalMonitor } from "./lib/thermal";
 import type { GPUInfo } from "./lib/types";
 
 type PageKey = "dashboard" | "tuning" | "profiles" | "safety" | "logs";
@@ -19,6 +20,22 @@ export default function App() {
   const [loadingGpus, setLoadingGpus] = useState(true);
   const [toast, setToast] = useState<ToastState | null>(null);
   const [safetyThreshold, setSafetyThreshold] = useState(85);
+  const monitorState = useRef({ gpus, safetyThreshold });
+  monitorState.current = { gpus, safetyThreshold };
+  useEffect(() => startThermalMonitor({
+    targets: () => monitorState.current.gpus,
+    threshold: () => monitorState.current.safetyThreshold,
+    temperature: api.getTemperature,
+    reset: api.protectGpu,
+    warnings: api.getLogWarnings,
+    notify: (success, message) => setToast({ tone: success ? "success" : "error", message }),
+    schedule: (callback, delay) => setTimeout(callback, delay),
+    cancel: (timer) => clearTimeout(timer)
+  }), []);
+  const updateThreshold = (value: number) => {
+    const valid = parseThreshold(value);
+    if (valid !== null) setSafetyThreshold(valid);
+  };
 
   const navItems: NavItem<PageKey>[] = useMemo(
     () => [
@@ -69,9 +86,10 @@ export default function App() {
     profiles: <Profiles gpuIndex={selectedGpu} gpus={gpus} onGpuChange={setSelectedGpu} onNotify={notify} />,
     safety: (
       <Safety
+        gpuUuid={gpus.find(gpu => gpu.index === selectedGpu)?.uuid}
         gpuIndex={selectedGpu}
         threshold={safetyThreshold}
-        onThresholdChange={setSafetyThreshold}
+        onThresholdChange={updateThreshold}
         onNotify={notify}
       />
     ),

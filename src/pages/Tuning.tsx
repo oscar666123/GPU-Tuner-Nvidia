@@ -12,6 +12,9 @@ interface TuningProps {
 }
 
 export default function Tuning({ gpuIndex, gpus, onGpuChange, onNotify }: TuningProps) {
+  const [readyGpu, setReadyGpu] = useState<string | null>(null);
+  const gpu = gpus.find((item) => item.index === gpuIndex);
+  const ready = Boolean(gpu && readyGpu === gpu.uuid);
   const [capabilities, setCapabilities] = useState<GpuCapabilities | null>(null);
   const [powerLimit, setPowerLimit] = useState(0);
   const [coreClock, setCoreClock] = useState(0);
@@ -29,12 +32,22 @@ export default function Tuning({ gpuIndex, gpus, onGpuChange, onNotify }: Tuning
 
   useEffect(() => {
     let mounted = true;
-    if (gpus.length === 0) return;
+    setReadyGpu(null);
+    setCapabilities(null);
+    setPowerLimitEnabled(false);
+    setCoreClockEnabled(false);
+    setMemoryClockEnabled(false);
+    setCoreOffsetEnabled(false);
+    setMemoryOffsetEnabled(false);
+    setConfirmOpen(false);
+    setConfirmResetOpen(false);
+    if (!gpu) return;
     setLoading(true);
     Promise.all([api.getCapabilities(gpuIndex), api.getTelemetry(gpuIndex)])
       .then(([caps, telemetry]) => {
         if (!mounted) return;
         setCapabilities(caps);
+        setReadyGpu(gpu.uuid);
         setPowerLimit(Math.round(telemetry.power_limit_watts));
         setCoreClock(telemetry.core_clock_mhz);
         setMemoryClock(telemetry.memory_clock_mhz);
@@ -55,7 +68,7 @@ export default function Tuning({ gpuIndex, gpus, onGpuChange, onNotify }: Tuning
     return () => {
       mounted = false;
     };
-  }, [gpuIndex, gpus.length, onNotify]);
+  }, [gpuIndex, gpu?.uuid, onNotify]);
 
   const limits = useMemo(
     () => ({
@@ -76,9 +89,11 @@ export default function Tuning({ gpuIndex, gpus, onGpuChange, onNotify }: Tuning
   const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
   const apply = async () => {
+    if (!ready || !gpu || loading) return;
     setLoading(true);
     const command: TuningCommand = {
       gpu_index: gpuIndex,
+      gpu_uuid: gpu.uuid,
       power_limit_watts: powerLimitEnabled && capabilities?.can_set_power_limit === "supported" ? powerLimit : null,
       core_clock_mhz: coreClockEnabled && capabilities?.can_set_core_clock === "supported" ? coreClock : null,
       memory_clock_mhz: memoryClockEnabled && capabilities?.can_set_memory_clock === "supported" ? memoryClock : null,
@@ -102,21 +117,22 @@ export default function Tuning({ gpuIndex, gpus, onGpuChange, onNotify }: Tuning
   };
 
   const reset = async () => {
+    if (!gpu || loading) return;
     setLoading(true);
     try {
-      const result = await api.resetGpuSettings(gpuIndex);
+      const result = await api.resetGpuSettings(gpuIndex, gpu.uuid);
+      onNotify({ tone: result.success ? "success" : "error", message: result.messages.join("; ") });
       const telemetry = await api.getTelemetry(gpuIndex);
       setPowerLimit(Math.round(telemetry.power_limit_watts));
       setCoreClock(telemetry.core_clock_mhz);
       setMemoryClock(telemetry.memory_clock_mhz);
-      setCoreOffset(0);
-      setMemoryOffset(0);
+      if (result.applied_core_clock_offset) setCoreOffset(0);
+      if (result.applied_memory_clock_offset) setMemoryOffset(0);
       setPowerLimitEnabled(false);
       setCoreClockEnabled(false);
       setMemoryClockEnabled(false);
       setCoreOffsetEnabled(false);
       setMemoryOffsetEnabled(false);
-      onNotify({ tone: result.success ? "success" : "error", message: result.messages.join("; ") });
     } catch (err) {
       onNotify({ tone: "error", message: String(err) });
     } finally {
@@ -132,7 +148,7 @@ export default function Tuning({ gpuIndex, gpus, onGpuChange, onNotify }: Tuning
           <p className="eyebrow">Guarded Writes</p>
           <h2>Tuning</h2>
         </div>
-        <select value={gpuIndex} onChange={(event) => onGpuChange(Number(event.target.value))} disabled={gpus.length === 0}>
+        <select value={gpuIndex} onChange={(event) => onGpuChange(Number(event.target.value))} disabled={loading || gpus.length === 0}>
           {gpus.map((gpu) => (
             <option key={gpu.index} value={gpu.index}>
               GPU {gpu.index}: {gpu.name}
@@ -158,7 +174,7 @@ export default function Tuning({ gpuIndex, gpus, onGpuChange, onNotify }: Tuning
           max={limits.powerMax}
           value={powerLimit}
           enabled={powerLimitEnabled}
-          disabled={loading || capabilities?.can_set_power_limit !== "supported"}
+          disabled={loading || !ready || capabilities?.can_set_power_limit !== "supported"}
           onEnabledChange={setPowerLimitEnabled}
           onChange={(value) => setPowerLimit(clamp(value, limits.powerMin, limits.powerMax))}
         />
@@ -169,7 +185,7 @@ export default function Tuning({ gpuIndex, gpus, onGpuChange, onNotify }: Tuning
           max={limits.coreClockMax}
           value={coreClock}
           enabled={coreClockEnabled}
-          disabled={loading || capabilities?.can_set_core_clock !== "supported"}
+          disabled={loading || !ready || capabilities?.can_set_core_clock !== "supported"}
           onEnabledChange={setCoreClockEnabled}
           onChange={setCoreClock}
           options={capabilities?.supported_core_clocks_mhz}
@@ -181,7 +197,7 @@ export default function Tuning({ gpuIndex, gpus, onGpuChange, onNotify }: Tuning
           max={limits.memoryClockMax}
           value={memoryClock}
           enabled={memoryClockEnabled}
-          disabled={loading || capabilities?.can_set_memory_clock !== "supported"}
+          disabled={loading || !ready || capabilities?.can_set_memory_clock !== "supported"}
           onEnabledChange={setMemoryClockEnabled}
           onChange={setMemoryClock}
           options={capabilities?.supported_memory_clocks_mhz}
@@ -193,7 +209,7 @@ export default function Tuning({ gpuIndex, gpus, onGpuChange, onNotify }: Tuning
           max={limits.coreMax}
           value={coreOffset}
           enabled={coreOffsetEnabled}
-          disabled={loading || capabilities?.can_set_core_clock_offset !== "supported"}
+          disabled={loading || !ready || capabilities?.can_set_core_clock_offset !== "supported"}
           onEnabledChange={setCoreOffsetEnabled}
           onChange={(value) => setCoreOffset(clamp(value, limits.coreMin, limits.coreMax))}
         />
@@ -204,15 +220,15 @@ export default function Tuning({ gpuIndex, gpus, onGpuChange, onNotify }: Tuning
           max={limits.memMax}
           value={memoryOffset}
           enabled={memoryOffsetEnabled}
-          disabled={loading || capabilities?.can_set_memory_clock_offset !== "supported"}
+          disabled={loading || !ready || capabilities?.can_set_memory_clock_offset !== "supported"}
           onEnabledChange={setMemoryOffsetEnabled}
           onChange={(value) => setMemoryOffset(clamp(value, limits.memMin, limits.memMax))}
         />
         <div className="actions">
-          <button className="button danger" type="button" onClick={() => setConfirmResetOpen(true)} disabled={loading}>
+          <button className="button danger" type="button" onClick={() => setConfirmResetOpen(true)} disabled={loading || !gpu}>
             Restore All Defaults
           </button>
-          <button className="button primary" type="button" onClick={() => setConfirmOpen(true)} disabled={loading}>
+          <button className="button primary" type="button" onClick={() => setConfirmOpen(true)} disabled={loading || !ready}>
             Apply
           </button>
         </div>

@@ -1,27 +1,42 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { parseThreshold } from "../lib/thermal";
 import { api } from "../lib/api";
 import type { ToastState } from "../components/Toast";
 
 interface SafetyProps {
   gpuIndex: number;
+  gpuUuid: string | undefined;
   threshold: number;
   onThresholdChange: (value: number) => void;
   onNotify: (toast: ToastState) => void;
 }
 
-export default function Safety({ gpuIndex, threshold, onThresholdChange, onNotify }: SafetyProps) {
+export default function Safety({ gpuIndex, gpuUuid, threshold, onThresholdChange, onNotify }: SafetyProps) {
+  const [draft, setDraft] = useState(String(threshold));
+  useEffect(() => setDraft(String(threshold)), [threshold]);
+  const commitThreshold = () => {
+    const next = parseThreshold(draft);
+    if (next === null) {
+      setDraft(String(threshold));
+      onNotify({ tone: "error", message: "Enter a whole temperature from 60 to 95 C." });
+    } else {
+      onThresholdChange(next);
+      setDraft(String(next));
+    }
+  };
   const [checking, setChecking] = useState(false);
 
   const checkNow = async () => {
+    if (!gpuUuid) return;
     setChecking(true);
     try {
-      const telemetry = await api.getTelemetry(gpuIndex);
-      if (telemetry.temperature_c >= threshold) {
-        const result = await api.resetGpuSettings(gpuIndex);
+      const temperature = await api.getTemperature(gpuUuid);
+      if (temperature >= threshold) {
+        const result = await api.protectGpu(gpuIndex, gpuUuid);
         onNotify({ tone: result.success ? "success" : "error", message: result.messages.join("; ") });
         return;
       }
-      onNotify({ tone: "success", message: `Temperature ${telemetry.temperature_c} C is below threshold` });
+      onNotify({ tone: "success", message: `Temperature ${temperature} C is below threshold` });
     } catch (err) {
       onNotify({ tone: "error", message: String(err) });
     } finally {
@@ -57,17 +72,19 @@ export default function Safety({ gpuIndex, threshold, onThresholdChange, onNotif
               type="number"
               min={60}
               max={95}
-              value={threshold}
-              onChange={(event) => onThresholdChange(Number(event.target.value))}
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+              onBlur={commitThreshold}
+              onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
             />
             <span>C</span>
           </div>
         </div>
         <div className="banner">
-          Dashboard checks this threshold every second. When the selected GPU reaches the threshold, reset is attempted and the event is logged.
+          While this application is open, all detected GPUs are checked across every page. Each GPU is checked independently every second. A GPU reaching the threshold triggers clock recovery while preserving its power limit. Timed-out GPUs are isolated until the driver responds.
         </div>
         <div className="actions">
-          <button className="button primary" type="button" onClick={checkNow} disabled={checking}>
+          <button className="button primary" type="button" onClick={checkNow} disabled={checking || !gpuUuid}>
             {checking ? "Checking..." : "Check Now"}
           </button>
         </div>

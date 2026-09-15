@@ -28,6 +28,15 @@ pub fn get_telemetry(gpu_index: u32) -> Result<GpuTelemetry, String> {
 
 pub fn get_capabilities(gpu_index: u32) -> Result<GpuCapabilities, String> {
     let nvml = nvml::Nvml::new()?;
+    let api = nvml.unique_pci_bus(gpu_index).and_then(nvapi::Nvapi::new);
+    capabilities_with(&nvml, &api, gpu_index)
+}
+
+fn capabilities_with(
+    nvml: &nvml::Nvml,
+    api: &Result<nvapi::Nvapi, String>,
+    gpu_index: u32,
+) -> Result<GpuCapabilities, String> {
     let mut notes = Vec::new();
     let power_range = nvml.power_limit_constraints(gpu_index);
     let locked_clock_range = nvml.locked_clock_ranges(gpu_index);
@@ -89,7 +98,7 @@ pub fn get_capabilities(gpu_index: u32) -> Result<GpuCapabilities, String> {
         }
     }
 
-    match nvapi::Nvapi::new() {
+    match api {
         Ok(api) => {
             if let Ok(version) = api.driver_version() {
                 notes.push(format!("NVAPI driver version: {version}"));
@@ -160,335 +169,358 @@ pub fn get_capabilities(gpu_index: u32) -> Result<GpuCapabilities, String> {
     })
 }
 
-pub fn apply_tuning(command: TuningCommand) -> Result<TuningResult, String> {
-    let capabilities = get_capabilities(command.gpu_index)?;
-    let mut result = TuningResult {
-        success: true,
-        applied_power_limit: false,
-        applied_core_clock: false,
-        applied_memory_clock: false,
-        applied_core_clock_offset: false,
-        applied_memory_clock_offset: false,
-        messages: Vec::new(),
-    };
+// Serialize mutations including NVAPI read-modify-write and thermal resets.
+fn write_lock(uuid: &str) -> Result<std::sync::Arc<std::sync::Mutex<()>>, String> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    type GpuLocks = Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>;
+    static LOCKS: OnceLock<GpuLocks> = OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| "GPU lock registry poisoned")?;
+    // Remove unused entries so invalid requests cannot grow the registry indefinitely.
+    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    Ok(locks.entry(uuid.to_string()).or_default().clone())
+}
 
+pub fn get_temperature(gpu_uuid: &str) -> Result<u32, String> {
+    let nvml = nvml::Nvml::new()?;
+    nvml.temperature_by_index(nvml.resolve_uuid(gpu_uuid)?)
+}
+
+pub fn resolve_uuid(uuid: &str) -> Result<u32, String> {
+    nvml::Nvml::new()?.resolve_uuid(uuid)
+}
+
+pub fn apply_tuning(mut command: TuningCommand) -> Result<TuningResult, String> {
+    let lock = write_lock(&command.gpu_uuid)?;
+    let _guard = lock.lock().map_err(|_| "GPU write lock poisoned")?;
+    let nvml = nvml::Nvml::new()?;
+    command.gpu_index = nvml.resolve_uuid(&command.gpu_uuid)?;
+    let index = command.gpu_index;
+    let api = nvml.unique_pci_bus(index).and_then(nvapi::Nvapi::new);
+    let caps = capabilities_with(&nvml, &api, index)?;
+    validate_command(&command, &caps)?;
+    let mut result = TuningResult::default();
     if let Some(watts) = command.power_limit_watts {
-        if matches!(capabilities.can_set_power_limit, CapabilityState::Supported) {
-            match set_power_limit(command.gpu_index, watts) {
-                Ok(_) => {
-                    result.applied_power_limit = true;
-                    result
-                        .messages
-                        .push(format!("Power limit set to {watts:.1} W"));
-                }
-                Err(error) => {
-                    result.success = false;
-                    result.messages.push(format!("Power limit failed: {error}"));
-                }
-            }
-        } else {
-            result.success = false;
-            result
-                .messages
-                .push("Power limit is unsupported on this GPU or driver.".to_string());
-        }
+        result.applied_power_limit = record(
+            &mut result,
+            "Power limit",
+            nvml.set_power_limit(index, watts),
+        );
     }
-
-    if command.core_clock_mhz.is_some() || command.memory_clock_mhz.is_some() {
-        if let Some(core_clock) = command.core_clock_mhz {
-            if matches!(capabilities.can_set_core_clock, CapabilityState::Supported) {
-                match set_core_locked_clock(command.gpu_index, core_clock) {
-                    Ok(_) => {
-                        result.applied_core_clock = true;
-                        result
-                            .messages
-                            .push(format!("Core clock locked to {core_clock} MHz"));
-                    }
-                    Err(error) => {
-                        result.success = false;
-                        result
-                            .messages
-                            .push(format!("Core clock lock failed: {error}"));
-                    }
-                }
-            } else {
-                result.success = false;
-                result
-                    .messages
-                    .push("Core clock lock is unsupported on this GPU or driver.".to_string());
-            }
-        }
-
-        if let Some(memory_clock) = command.memory_clock_mhz {
-            if matches!(
-                capabilities.can_set_memory_clock,
-                CapabilityState::Supported
-            ) {
-                match set_memory_locked_clock(command.gpu_index, memory_clock) {
-                    Ok(_) => {
-                        result.applied_memory_clock = true;
-                        result
-                            .messages
-                            .push(format!("Memory clock locked to {memory_clock} MHz"));
-                    }
-                    Err(error) => {
-                        result.success = false;
-                        result
-                            .messages
-                            .push(format!("Memory clock lock failed: {error}"));
-                    }
-                }
-            } else {
-                result.success = false;
-                result
-                    .messages
-                    .push("Memory clock lock is unsupported on this GPU or driver.".to_string());
-            }
-        }
-
-        if result.applied_core_clock || result.applied_memory_clock {
-            result.messages.push(
-                "Locked clocks use NVML locked-clock APIs, not application clock pairs."
-                    .to_string(),
-            );
-        } else {
-            result.success = false;
-        }
+    if let Some(clock) = command.core_clock_mhz {
+        result.applied_core_clock = record(
+            &mut result,
+            "Core clock",
+            nvml.set_gpu_locked_clocks(index, clock, clock),
+        );
     }
-
+    if let Some(clock) = command.memory_clock_mhz {
+        result.applied_memory_clock = record(
+            &mut result,
+            "Memory clock",
+            nvml.set_memory_locked_clocks(index, clock, clock),
+        );
+    }
     if let Some(offset) = command.core_clock_offset_mhz {
-        if offset < capabilities.core_clock_offset_min_mhz
-            || offset > capabilities.core_clock_offset_max_mhz
-        {
-            result.success = false;
-            result.messages.push(format!(
-                "Core clock offset {offset} MHz is outside {}..{} MHz",
-                capabilities.core_clock_offset_min_mhz, capabilities.core_clock_offset_max_mhz
-            ));
-        } else if matches!(
-            capabilities.can_set_core_clock_offset,
-            CapabilityState::Supported
-        ) {
-            match set_core_clock_offset(command.gpu_index, offset) {
-                Ok(_) => {
-                    result.applied_core_clock_offset = true;
-                    result
-                        .messages
-                        .push(format!("Core clock offset set to {offset} MHz"));
-                }
-                Err(error) => {
-                    result.success = false;
-                    result
-                        .messages
-                        .push(format!("Core clock offset failed: {error}"));
-                }
-            }
-        } else {
-            result.success = false;
-            result
-                .messages
-                .push("Core clock offset is unsupported on this GPU or driver.".to_string());
-        }
+        result.applied_core_clock_offset = record(
+            &mut result,
+            "Core offset",
+            core_offset(&nvml, &api, index, offset),
+        );
     }
-
     if let Some(offset) = command.memory_clock_offset_mhz {
-        if offset < capabilities.memory_clock_offset_min_mhz
-            || offset > capabilities.memory_clock_offset_max_mhz
-        {
-            result.success = false;
-            result.messages.push(format!(
-                "Memory clock offset {offset} MHz is outside {}..{} MHz",
-                capabilities.memory_clock_offset_min_mhz, capabilities.memory_clock_offset_max_mhz
-            ));
-        } else if matches!(
-            capabilities.can_set_memory_clock_offset,
-            CapabilityState::Supported
-        ) {
-            match set_memory_clock_offset(command.gpu_index, offset) {
-                Ok(_) => {
-                    result.applied_memory_clock_offset = true;
-                    result
-                        .messages
-                        .push(format!("Memory clock offset set to {offset} MHz"));
-                }
-                Err(error) => {
-                    result.success = false;
-                    result
-                        .messages
-                        .push(format!("Memory clock offset failed: {error}"));
-                }
-            }
-        } else {
-            result.success = false;
-            result
-                .messages
-                .push("Memory clock offset is unsupported on this GPU or driver.".to_string());
-        }
+        result.applied_memory_clock_offset = record(
+            &mut result,
+            "Memory offset",
+            memory_offset(&nvml, &api, index, offset),
+        );
     }
-
+    result.success = result
+        .reset_items
+        .iter()
+        .all(|item| item.status == ResetStatus::Success)
+        && !result.reset_items.is_empty();
+    result.reset_items.clear();
     if result.messages.is_empty() {
         result
             .messages
-            .push("No tuning values were requested.".to_string());
+            .push("Select at least one tuning value.".into());
     }
-
     Ok(result)
 }
 
-pub fn set_power_limit(gpu_index: u32, watts: f64) -> Result<bool, String> {
-    let nvml = nvml::Nvml::new()?;
-    let (min, max) = nvml.power_limit_constraints(gpu_index)?;
-    crate::safety::validate_power_limit(watts, min, max)?;
-    nvml.set_power_limit(gpu_index, watts)?;
-    Ok(true)
+fn validate_command(command: &TuningCommand, caps: &GpuCapabilities) -> Result<(), String> {
+    if let Some(watts) = command.power_limit_watts {
+        supported(&caps.can_set_power_limit, "Power limit")?;
+        crate::safety::validate_power_limit(
+            watts,
+            caps.power_limit_min_watts,
+            caps.power_limit_max_watts,
+        )?;
+    }
+    for (value, state, min, max, label) in [
+        (
+            command.core_clock_mhz,
+            &caps.can_set_core_clock,
+            caps.core_clock_min_mhz,
+            caps.core_clock_max_mhz,
+            "Core clock",
+        ),
+        (
+            command.memory_clock_mhz,
+            &caps.can_set_memory_clock,
+            caps.memory_clock_min_mhz,
+            caps.memory_clock_max_mhz,
+            "Memory clock",
+        ),
+    ] {
+        if let Some(value) = value {
+            supported(state, label)?;
+            if value < min || value > max {
+                return Err(format!("{label} {value} MHz is outside {min}..{max} MHz"));
+            }
+        }
+    }
+    for (value, state, min, max, label) in [
+        (
+            command.core_clock_offset_mhz,
+            &caps.can_set_core_clock_offset,
+            caps.core_clock_offset_min_mhz,
+            caps.core_clock_offset_max_mhz,
+            "Core offset",
+        ),
+        (
+            command.memory_clock_offset_mhz,
+            &caps.can_set_memory_clock_offset,
+            caps.memory_clock_offset_min_mhz,
+            caps.memory_clock_offset_max_mhz,
+            "Memory offset",
+        ),
+    ] {
+        if let Some(value) = value {
+            supported(state, label)?;
+            crate::safety::validate_clock_offset(value, min, max, label)?;
+        }
+    }
+    Ok(())
 }
 
-pub fn set_core_locked_clock(gpu_index: u32, core_clock_mhz: u32) -> Result<bool, String> {
-    let capabilities = get_capabilities(gpu_index)?;
-    if core_clock_mhz < capabilities.core_clock_min_mhz
-        || core_clock_mhz > capabilities.core_clock_max_mhz
-    {
-        return Err(format!(
-            "Core clock {core_clock_mhz} MHz is outside {}..{} MHz",
-            capabilities.core_clock_min_mhz, capabilities.core_clock_max_mhz
-        ));
+fn supported(state: &CapabilityState, label: &str) -> Result<(), String> {
+    if matches!(state, CapabilityState::Supported) {
+        Ok(())
+    } else {
+        Err(format!("{label} is unavailable"))
     }
-    let nvml = nvml::Nvml::new()?;
-    nvml.set_gpu_locked_clocks(gpu_index, core_clock_mhz, core_clock_mhz)?;
-    Ok(true)
 }
 
-pub fn set_memory_locked_clock(gpu_index: u32, memory_clock_mhz: u32) -> Result<bool, String> {
-    let capabilities = get_capabilities(gpu_index)?;
-    if memory_clock_mhz < capabilities.memory_clock_min_mhz
-        || memory_clock_mhz > capabilities.memory_clock_max_mhz
-    {
-        return Err(format!(
-            "Memory clock {memory_clock_mhz} MHz is outside {}..{} MHz",
-            capabilities.memory_clock_min_mhz, capabilities.memory_clock_max_mhz
-        ));
-    }
-    let nvml = nvml::Nvml::new()?;
-    nvml.set_memory_locked_clocks(gpu_index, memory_clock_mhz, memory_clock_mhz)?;
-    Ok(true)
-}
-
-pub fn set_core_clock_offset(gpu_index: u32, offset_mhz: i32) -> Result<bool, String> {
-    let capabilities = get_capabilities(gpu_index)?;
-    crate::safety::validate_clock_offset(
-        offset_mhz,
-        capabilities.core_clock_offset_min_mhz,
-        capabilities.core_clock_offset_max_mhz,
-        "core clock",
-    )?;
-    if !matches!(
-        capabilities.can_set_core_clock_offset,
-        CapabilityState::Supported
-    ) {
-        return Err("Core clock offset is not editable on this GPU or driver.".to_string());
-    }
-    nvml::Nvml::new()
-        .and_then(|nvml| nvml.set_core_clock_offset(gpu_index, offset_mhz))
-        .or_else(|nvml_error| {
-            nvapi::Nvapi::new()
-                .and_then(|nvapi| nvapi.set_core_clock_offset(gpu_index, offset_mhz))
-                .map_err(|nvapi_error| format!("NVML core offset failed: {nvml_error}; NVAPI fallback failed: {nvapi_error}"))
-        })?;
-    Ok(true)
-}
-
-pub fn set_memory_clock_offset(gpu_index: u32, offset_mhz: i32) -> Result<bool, String> {
-    let capabilities = get_capabilities(gpu_index)?;
-    crate::safety::validate_clock_offset(
-        offset_mhz,
-        capabilities.memory_clock_offset_min_mhz,
-        capabilities.memory_clock_offset_max_mhz,
-        "memory clock",
-    )?;
-    if !matches!(
-        capabilities.can_set_memory_clock_offset,
-        CapabilityState::Supported
-    ) {
-        return Err("Memory clock offset is not editable on this GPU or driver.".to_string());
-    }
-    nvml::Nvml::new()
-        .and_then(|nvml| nvml.set_memory_clock_offset(gpu_index, offset_mhz))
-        .or_else(|nvml_error| {
-            nvapi::Nvapi::new()
-                .and_then(|nvapi| nvapi.set_memory_clock_offset(gpu_index, offset_mhz))
-                .map_err(|nvapi_error| format!("NVML memory offset failed: {nvml_error}; NVAPI fallback failed: {nvapi_error}"))
-        })?;
-    Ok(true)
-}
-
-pub fn reset_gpu_settings(gpu_index: u32) -> Result<TuningResult, String> {
-    let mut messages = Vec::new();
-    let mut reset_count = 0;
-    let mut power_limit_reset = false;
-    let mut core_clock_reset = false;
-    let mut memory_clock_reset = false;
-    let mut offset_reset = false;
-
-    match nvml::Nvml::new().and_then(|nvml| {
-        let default_power_limit = nvml.default_power_limit(gpu_index)?;
-        nvml.set_power_limit(gpu_index, default_power_limit)?;
-        Ok(default_power_limit)
-    }) {
-        Ok(default_power_limit) => {
-            reset_count += 1;
-            power_limit_reset = true;
-            messages.push(format!(
-                "Power limit restored to default {default_power_limit:.1} W."
-            ));
-        }
-        Err(error) => {
-            messages.push(format!("Power limit default restore failed: {error}"));
-        }
-    }
-
-    match nvml::Nvml::new().and_then(|nvml| nvml.reset_gpu_locked_clocks(gpu_index)) {
-        Ok(_) => {
-            reset_count += 1;
-            core_clock_reset = true;
-            messages.push("GPU locked clocks reset through NVML.".to_string());
-        }
-        Err(error) => {
-            messages.push(format!("GPU locked clock reset failed: {error}"));
-        }
-    }
-
-    match nvml::Nvml::new().and_then(|nvml| nvml.reset_memory_locked_clocks(gpu_index)) {
-        Ok(_) => {
-            reset_count += 1;
-            memory_clock_reset = true;
-            messages.push("Memory locked clocks reset through NVML.".to_string());
-        }
-        Err(error) => {
-            messages.push(format!("Memory locked clock reset failed: {error}"));
-        }
-    }
-
-    match nvml::Nvml::new()
-        .and_then(|nvml| nvml.reset_clock_offsets(gpu_index))
-        .or_else(|_| nvapi::Nvapi::new().and_then(|nvapi| nvapi.reset_clock_offsets(gpu_index)))
-    {
-        Ok(_) => {
-            reset_count += 1;
-            offset_reset = true;
-            messages.push("Clock offsets reset.".to_string());
-        }
-        Err(error) => {
-            messages.push(format!("Clock offset reset failed: {error}"));
-        }
-    }
-
-    Ok(TuningResult {
-        success: reset_count > 0,
-        applied_power_limit: power_limit_reset,
-        applied_core_clock: core_clock_reset,
-        applied_memory_clock: memory_clock_reset,
-        applied_core_clock_offset: offset_reset,
-        applied_memory_clock_offset: offset_reset,
-        messages,
+fn core_offset(
+    nvml: &nvml::Nvml,
+    api: &Result<nvapi::Nvapi, String>,
+    index: u32,
+    offset: i32,
+) -> Result<(), String> {
+    nvml.set_core_clock_offset(index, offset).or_else(|error| {
+        api.as_ref()
+            .map_err(Clone::clone)
+            .and_then(|api| api.set_core_clock_offset(index, offset))
+            .map_err(|fallback| format!("NVML: {error}; NVAPI: {fallback}"))
     })
+}
+fn memory_offset(
+    nvml: &nvml::Nvml,
+    api: &Result<nvapi::Nvapi, String>,
+    index: u32,
+    offset: i32,
+) -> Result<(), String> {
+    nvml.set_memory_clock_offset(index, offset)
+        .or_else(|error| {
+            api.as_ref()
+                .map_err(Clone::clone)
+                .and_then(|api| api.set_memory_clock_offset(index, offset))
+                .map_err(|fallback| format!("NVML: {error}; NVAPI: {fallback}"))
+        })
+}
+
+use models::{ResetItem, ResetStatus};
+fn record(result: &mut TuningResult, label: &str, outcome: Result<(), String>) -> bool {
+    let (status, message) = match outcome {
+        Ok(()) => (ResetStatus::Success, format!("{label}: succeeded")),
+        Err(error) => (ResetStatus::Failed, format!("{label}: {error}")),
+    };
+    let success = status == ResetStatus::Success;
+    result.messages.push(message.clone());
+    result.reset_items.push(ResetItem {
+        setting: label.into(),
+        status,
+        message,
+    });
+    success
+}
+
+pub fn reset_gpu_settings(gpu_index: u32, gpu_uuid: &str) -> Result<TuningResult, String> {
+    restore_gpu(gpu_index, gpu_uuid, false)
+}
+
+pub fn protect_gpu(gpu_index: u32, gpu_uuid: &str) -> Result<TuningResult, String> {
+    restore_gpu(gpu_index, gpu_uuid, true)
+}
+
+fn restore_gpu(gpu_index: u32, gpu_uuid: &str, thermal: bool) -> Result<TuningResult, String> {
+    let lock = write_lock(gpu_uuid)?;
+    let _guard = lock.lock().map_err(|_| "GPU write lock poisoned")?;
+    let nvml = nvml::Nvml::new()?;
+    let index = nvml.resolve_uuid(gpu_uuid)?;
+    let _ = gpu_index; // UUID remains authoritative after re-enumeration.
+    let api = nvml.unique_pci_bus(index).and_then(nvapi::Nvapi::new);
+    let mut result = TuningResult::default();
+    result.applied_power_limit = restore_power(&mut result, thermal, || {
+        nvml.default_power_limit(index)
+            .and_then(|watts| nvml.set_power_limit(index, watts))
+    });
+    result.applied_core_clock = record_reset(
+        &mut result,
+        "Core clock",
+        nvml.reset_gpu_locked_clocks(index),
+    );
+    result.applied_memory_clock = record_reset(
+        &mut result,
+        "Memory clock",
+        nvml.reset_memory_locked_clocks(index),
+    );
+    result.applied_core_clock_offset = record_reset(
+        &mut result,
+        "Core offset",
+        core_offset(&nvml, &api, index, 0),
+    );
+    result.applied_memory_clock_offset = record_reset(
+        &mut result,
+        "Memory offset",
+        memory_offset(&nvml, &api, index, 0),
+    );
+    result.success = reset_succeeded(&result.reset_items);
+    Ok(result)
+}
+
+fn restore_power(
+    result: &mut TuningResult,
+    thermal: bool,
+    restore: impl FnOnce() -> Result<(), String>,
+) -> bool {
+    if thermal {
+        let message = "Power limit: preserved during thermal protection".to_string();
+        result.messages.push(message.clone());
+        result.reset_items.push(ResetItem {
+            setting: "Power limit".into(),
+            status: ResetStatus::Skipped,
+            message,
+        });
+        false
+    } else {
+        record_reset(result, "Power limit", restore())
+    }
+}
+
+fn record_reset(result: &mut TuningResult, label: &str, outcome: Result<(), String>) -> bool {
+    // Only a direct NVML NOT_SUPPORTED response is a confirmed skip. Fallback
+    // failures and unavailable entry points retain failure status.
+    if let Err(error) = &outcome {
+        if error.starts_with("NVML[3]") {
+            let message = format!("{label}: skipped (unsupported by this GPU)");
+            result.messages.push(message.clone());
+            result.reset_items.push(ResetItem {
+                setting: label.into(),
+                status: ResetStatus::Skipped,
+                message,
+            });
+            return false;
+        }
+    }
+    record(result, label, outcome)
+}
+
+fn reset_succeeded(items: &[ResetItem]) -> bool {
+    items.iter().any(|item| item.status == ResetStatus::Success)
+        && items.iter().all(|item| item.status != ResetStatus::Failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn thermal_recovery_preserves_lower_power_cap() {
+        let mut result = TuningResult::default();
+        assert!(!restore_power(&mut result, true, || panic!(
+            "thermal recovery must preserve power"
+        )));
+        assert_eq!(result.reset_items[0].status, ResetStatus::Skipped);
+        let mut called = false;
+        assert!(restore_power(&mut result, false, || {
+            called = true;
+            Ok(())
+        }));
+        assert!(called);
+    }
+    #[test]
+    fn hung_gpu_lock_does_not_block_other_gpu() {
+        let a = write_lock("test-a").unwrap();
+        let held = a.lock().unwrap();
+        let a2 = write_lock("test-a").unwrap();
+        let b = write_lock("test-b").unwrap();
+        assert!(a2.try_lock().is_err());
+        assert!(b.try_lock().is_ok());
+        drop(held);
+        assert!(a2.try_lock().is_ok());
+    }
+    #[test]
+    fn unsupported_reset_is_separate_from_failure() {
+        let mut result = TuningResult::default();
+        assert!(!record_reset(
+            &mut result,
+            "core",
+            Err("NVML[3] unsupported".into())
+        ));
+        assert!(!reset_succeeded(&result.reset_items));
+        record_reset(&mut result, "power", Ok(()));
+        assert!(reset_succeeded(&result.reset_items));
+        record_reset(&mut result, "memory", Err("NVML[4] no permission".into()));
+        assert!(!reset_succeeded(&result.reset_items));
+    }
+    #[test]
+    #[ignore = "Requires a local NVIDIA GPU; read-only driver queries"]
+    fn hardware_read_only() {
+        let nvml = nvml::Nvml::new().unwrap();
+        let gpus = nvml.gpu_list().unwrap();
+        assert!(!gpus.is_empty());
+        for gpu in gpus {
+            assert_eq!(nvml.resolve_uuid(&gpu.uuid).unwrap(), gpu.index);
+            let bus = nvml.unique_pci_bus(gpu.index).unwrap();
+            let api = nvapi::Nvapi::new(bus).unwrap();
+            let caps = capabilities_with(&nvml, &Ok(api), gpu.index).unwrap();
+            println!(
+                "GPU {}: {}; PCI bus {}; temperature {} C; core offset {:?}",
+                gpu.index,
+                gpu.name,
+                bus,
+                nvml.temperature_by_index(gpu.index).unwrap(),
+                caps.can_set_core_clock_offset
+            );
+        }
+    }
+    #[test]
+    fn partial_reset_is_failure() {
+        let mut result = TuningResult::default();
+        record(&mut result, "power", Ok(()));
+        record(&mut result, "core", Err("driver failure".into()));
+        assert!(!reset_succeeded(&result.reset_items));
+        assert!(!reset_succeeded(&[]));
+    }
+    #[test]
+    fn complete_reset_succeeds() {
+        let mut result = TuningResult::default();
+        record(&mut result, "power", Ok(()));
+        record(&mut result, "core", Ok(()));
+        assert!(reset_succeeded(&result.reset_items));
+    }
 }

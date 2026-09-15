@@ -31,11 +31,14 @@ export default function Profiles({ gpuIndex, gpus, onGpuChange, onNotify }: Prof
     refresh().catch((err) => onNotify({ tone: "error", message: String(err) }));
   }, [onNotify]);
 
-  useEffect(() => {
+  const selectGpu = (index: number) => {
     setPowerLimit(null);
     setCoreClock(null);
     setMemoryClock(null);
-  }, [gpuIndex]);
+    setCoreOffset(0);
+    setMemoryOffset(0);
+    onGpuChange(index);
+  };
 
   const activeGpu = useMemo(() => gpus.find((gpu) => gpu.index === gpuIndex), [gpus, gpuIndex]);
 
@@ -44,6 +47,7 @@ export default function Profiles({ gpuIndex, gpus, onGpuChange, onNotify }: Prof
     const profile: Profile = {
       name: name.trim(),
       gpu_index: gpuIndex,
+      gpu_uuid: activeGpu?.uuid ?? null,
       power_limit_watts: powerLimit,
       core_clock_mhz: coreClock,
       memory_clock_mhz: memoryClock,
@@ -52,6 +56,10 @@ export default function Profiles({ gpuIndex, gpus, onGpuChange, onNotify }: Prof
       created_at: now,
       updated_at: now
     };
+    if (!profile.gpu_uuid) {
+      onNotify({ tone: "error", message: "Select an available GPU before saving." });
+      return;
+    }
     if (!profile.name) {
       onNotify({ tone: "error", message: "Profile name is required" });
       return;
@@ -69,21 +77,32 @@ export default function Profiles({ gpuIndex, gpus, onGpuChange, onNotify }: Prof
   };
 
   const loadForApply = async (profile: Profile) => {
+    const target = gpus.find((gpu) => gpu.uuid === profile.gpu_uuid);
+    if (target) onGpuChange(target.index);
     setName(profile.name);
     setPowerLimit(profile.power_limit_watts);
     setCoreClock(profile.core_clock_mhz ?? null);
     setMemoryClock(profile.memory_clock_mhz ?? null);
     setCoreOffset(profile.core_clock_offset_mhz ?? 0);
     setMemoryOffset(profile.memory_clock_offset_mhz ?? 0);
+    if (!profile.gpu_uuid) {
+      onNotify({ tone: "info", message: "This older profile needs a GPU identity. Select its intended GPU, review the values, and save it again." });
+      return;
+    }
+    if (!target) {
+      onNotify({ tone: "error", message: "The GPU saved in this profile is unavailable. Review and rebind it before applying." });
+      return;
+    }
     setPendingProfile(profile);
   };
 
   const applyProfile = async () => {
-    if (!pendingProfile) return;
+    if (!pendingProfile?.gpu_uuid) return;
     setLoading(true);
     try {
       const result = await api.applyTuning({
         gpu_index: pendingProfile.gpu_index,
+        gpu_uuid: pendingProfile.gpu_uuid,
         power_limit_watts: pendingProfile.power_limit_watts,
         core_clock_mhz: pendingProfile.core_clock_mhz,
         memory_clock_mhz: pendingProfile.memory_clock_mhz,
@@ -119,7 +138,7 @@ export default function Profiles({ gpuIndex, gpus, onGpuChange, onNotify }: Prof
           <p className="eyebrow">Local JSON Profiles</p>
           <h2>Profiles</h2>
         </div>
-        <select value={gpuIndex} onChange={(event) => onGpuChange(Number(event.target.value))} disabled={gpus.length === 0}>
+        <select value={gpuIndex} onChange={(event) => selectGpu(Number(event.target.value))} disabled={gpus.length === 0}>
           {gpus.map((gpu) => (
             <option key={gpu.index} value={gpu.index}>
               GPU {gpu.index}: {gpu.name}
@@ -208,7 +227,7 @@ export default function Profiles({ gpuIndex, gpus, onGpuChange, onNotify }: Prof
       <ConfirmDialog
         open={Boolean(pendingProfile)}
         title="Apply profile"
-        message={`Apply ${pendingProfile?.name ?? "profile"} to GPU ${pendingProfile?.gpu_index ?? gpuIndex}?`}
+        message={`Apply ${pendingProfile?.name ?? "profile"} to ${gpus.find((gpu) => gpu.uuid === pendingProfile?.gpu_uuid)?.name ?? "unavailable GPU"} (${pendingProfile?.gpu_uuid ?? ""})?`}
         busy={loading}
         onCancel={() => setPendingProfile(null)}
         onConfirm={applyProfile}

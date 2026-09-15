@@ -93,12 +93,13 @@ struct NvPstates20Info {
 pub struct Nvapi {
     lib: Library,
     query: QueryInterface,
+    pci_bus: u32,
 }
 
 impl Nvapi {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(pci_bus: u32) -> Result<Self, String> {
         unsafe {
-            let lib = Library::new("nvapi64.dll").map_err(|error| {
+            let lib = crate::platform::load_driver("nvapi64.dll").map_err(|error| {
                 format!("nvapi64.dll was not found or could not be loaded: {error}")
             })?;
             let query = {
@@ -117,7 +118,13 @@ impl Nvapi {
             if status != NVAPI_OK {
                 return Err(format!("NVAPI initialization failed with status {status}"));
             }
-            Ok(Self { lib, query })
+            let api = Self {
+                lib,
+                query,
+                pci_bus,
+            };
+            api.physical_gpu(0)?;
+            Ok(api)
         }
     }
 
@@ -187,29 +194,6 @@ impl Nvapi {
         )
     }
 
-    pub fn reset_clock_offsets(&self, gpu_index: u32) -> Result<(), String> {
-        let mut info = self.pstates20(gpu_index)?;
-        let pstate = p0_mut(&mut info)
-            .ok_or_else(|| "P0 performance state was not reported by NVAPI.".to_string())?;
-        let mut changed = false;
-        for domain in [
-            NVAPI_GPU_PUBLIC_CLOCK_GRAPHICS,
-            NVAPI_GPU_PUBLIC_CLOCK_MEMORY,
-        ] {
-            if let Some(entry) = clock_entry_mut(pstate, domain) {
-                if is_editable(entry) {
-                    entry.freq_delta_khz.value = 0;
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            self.set_pstates20(gpu_index, &info)
-        } else {
-            Err("No editable P0 core or memory offset entry was reported by NVAPI.".to_string())
-        }
-    }
-
     fn set_clock_offset(
         &self,
         gpu_index: u32,
@@ -275,7 +259,7 @@ impl Nvapi {
         }
     }
 
-    fn physical_gpu(&self, index: u32) -> Result<NvPhysicalGpuHandle, String> {
+    fn physical_gpu(&self, _index: u32) -> Result<NvPhysicalGpuHandle, String> {
         unsafe {
             let ptr = (self.query)(NVAPI_ENUM_PHYSICAL_GPUS_ID);
             if ptr.is_null() {
@@ -289,13 +273,25 @@ impl Nvapi {
                 func(handles.as_mut_ptr(), &mut count),
                 "NvAPI_EnumPhysicalGPUs",
             )?;
-            if index >= count as u32 {
-                return Err(format!(
-                    "NVAPI physical GPU index {index} is outside 0..{}.",
-                    count.saturating_sub(1)
-                ));
+            if count < 0 || count as usize > handles.len() {
+                return Err("Invalid NVAPI GPU count".into());
             }
-            Ok(handles[index as usize])
+            let ptr = (self.query)(0x1be0b8e5); // NvAPI_GPU_GetBusId
+            if ptr.is_null() {
+                return Err("NVAPI PCI bus query unavailable".into());
+            }
+            let get_bus: unsafe extern "C" fn(NvPhysicalGpuHandle, *mut u32) -> NvapiStatus =
+                mem::transmute(ptr);
+            let mut buses = Vec::new();
+            for handle in &handles[..count as usize] {
+                if handle.is_null() {
+                    return Err("Invalid NVAPI GPU handle".into());
+                }
+                let mut bus = 0;
+                self.check(get_bus(*handle, &mut bus), "get PCI bus")?;
+                buses.push(bus);
+            }
+            Ok(handles[unique_bus_match(&buses, self.pci_bus)?])
         }
     }
 
@@ -365,4 +361,32 @@ fn khz_to_mhz(value: i32) -> i32 {
 
 fn mhz_to_khz(value: i32) -> i32 {
     value.saturating_mul(1000)
+}
+
+fn unique_bus_match(buses: &[u32], target: u32) -> Result<usize, String> {
+    let matches: Vec<_> = buses
+        .iter()
+        .enumerate()
+        .filter(|(_, bus)| **bus == target)
+        .map(|(i, _)| i)
+        .collect();
+    match matches.as_slice() {
+        [index] => Ok(*index),
+        _ => Err("NVAPI PCI identity is missing or ambiguous".into()),
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    #[test]
+    fn maps_reordered_devices() {
+        assert_eq!(unique_bus_match(&[9, 3], 3).unwrap(), 1);
+    }
+    #[test]
+    fn refuses_missing_or_duplicate_identity() {
+        assert!(unique_bus_match(&[9, 3], 8).is_err());
+        assert!(unique_bus_match(&[3, 3], 3).is_err());
+        assert!(unique_bus_match(&[], 3).is_err());
+    }
 }

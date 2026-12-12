@@ -1,89 +1,141 @@
-use std::path::Path;
+use std::{ffi::CStr, path::Path};
+use windows_sys::Win32::{
+    Foundation::{
+        CloseHandle, FreeLibrary, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HMODULE, SYSTEMTIME,
+    },
+    Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH},
+    System::{
+        LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+        SystemInformation::{GetLocalTime, GetSystemTime},
+        Threading::CreateMutexW,
+        Time::SystemTimeToTzSpecificLocalTime,
+    },
+    UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION},
+};
 
-/// Restrict both the driver library and its dependencies to Windows System32.
-#[cfg(windows)]
-pub fn load_driver(name: &str) -> Result<libloading::Library, String> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+pub fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
+/// A driver DLL loaded from System32 only; its dependencies are restricted to System32 as well.
+pub struct Driver(HMODULE);
+
+// A module handle stays valid on any thread until `FreeLibrary`.
+unsafe impl Send for Driver {}
+
+impl Driver {
+    pub fn load(name: &str) -> Result<Self, String> {
+        let module = unsafe {
+            LoadLibraryExW(
+                wide(name).as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return Err(format!(
+                "{name} could not be loaded: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self(module))
     }
-    if !matches!(name, "nvml.dll" | "nvapi64.dll") {
-        return Err("Unrecognized driver library".into());
-    }
-    let mut buffer = vec![0u16; 32768];
-    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
-    if len == 0 || len as usize >= buffer.len() {
-        return Err(format!(
-            "System directory query failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let path = std::path::PathBuf::from(OsString::from_wide(&buffer[..len as usize])).join(name);
-    unsafe {
-        libloading::os::windows::Library::load_with_flags(&path, 0x00000800)
-            .map(Into::into)
-            .map_err(|error| format!("Failed to load trusted driver {}: {error}", path.display()))
+
+    /// # Safety
+    /// `F` must be the `extern "C"` function pointer type of the exported symbol.
+    pub unsafe fn symbol<F: Copy>(&self, name: &CStr) -> Option<F> {
+        const { assert!(size_of::<F>() == size_of::<usize>()) };
+        GetProcAddress(self.0, name.as_ptr().cast()).map(|f| std::mem::transmute_copy(&f))
     }
 }
 
-#[cfg(not(windows))]
-pub fn load_driver(_: &str) -> Result<libloading::Library, String> {
-    Err("GPU tuning requires Windows".into())
+impl Drop for Driver {
+    fn drop(&mut self) {
+        unsafe { FreeLibrary(self.0) };
+    }
 }
 
-#[cfg(windows)]
+/// Same-directory rename, replacing the previous file, with write-through.
 pub fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn MoveFileExW(existing: *const u16, target: *const u16, flags: u32) -> i32;
+    let path = |p: &Path| {
+        p.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>()
+    };
+    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    if unsafe { MoveFileExW(path(source).as_ptr(), path(destination).as_ptr(), flags) } == 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    let source: Vec<_> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-    let destination: Vec<_> = destination
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    // Same-directory rename, replacing the previous file, with write-through.
-    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0x1 | 0x8) } == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
+    Ok(())
+}
+
+pub fn data_dir() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| ".".into())
+        .join("GPU Tuner")
+}
+
+/// Current UTC time as RFC 3339, e.g. `2026-12-12T03:04:05.678Z`.
+pub fn utc_timestamp() -> String {
+    let mut t = SYSTEMTIME::default();
+    unsafe { GetSystemTime(&mut t) };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+    )
+}
+
+/// Current local wall-clock time as `HH:MM:SS`.
+pub fn local_clock() -> String {
+    let mut t = SYSTEMTIME::default();
+    unsafe { GetLocalTime(&mut t) };
+    format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+}
+
+/// Convert an RFC 3339 UTC timestamp to local `YYYY-MM-DD HH:MM:SS`; unknown text is kept.
+pub fn local_time(utc: &str) -> String {
+    let field = |range: std::ops::Range<usize>| utc.get(range)?.parse::<u16>().ok();
+    let parsed = (|| {
+        Some(SYSTEMTIME {
+            wYear: field(0..4)?,
+            wMonth: field(5..7)?,
+            wDay: field(8..10)?,
+            wHour: field(11..13)?,
+            wMinute: field(14..16)?,
+            wSecond: field(17..19)?,
+            ..Default::default()
+        })
+    })();
+    let mut t = SYSTEMTIME::default();
+    match parsed {
+        Some(utc)
+            if unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut t) } != 0 =>
+        {
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+            )
+        }
+        _ => utc.to_string(),
     }
 }
 
-#[cfg(not(windows))]
-pub fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
-    std::fs::rename(source, destination)
-}
-#[cfg(windows)]
-pub struct InstanceGuard(*mut std::ffi::c_void);
+pub struct InstanceGuard(HANDLE);
 
-#[cfg(windows)]
 impl InstanceGuard {
     pub fn acquire(name: &str) -> Result<Option<Self>, String> {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn CreateMutexW(
-                attributes: *const std::ffi::c_void,
-                owner: i32,
-                name: *const u16,
-            ) -> *mut std::ffi::c_void;
-            fn GetLastError() -> u32;
-            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
-        }
-        let name: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
         unsafe {
-            let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            let handle = CreateMutexW(std::ptr::null(), 0, wide(name).as_ptr());
             let error = GetLastError();
             if handle.is_null() {
                 return Err(format!(
                     "Single-instance protection failed: Windows error {error}"
                 ));
             }
-            if error == 183 {
+            if error == ERROR_ALREADY_EXISTS {
                 CloseHandle(handle);
                 return Ok(None);
             }
@@ -92,39 +144,25 @@ impl InstanceGuard {
     }
 }
 
-#[cfg(windows)]
 impl Drop for InstanceGuard {
     fn drop(&mut self) {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
-        }
-        unsafe {
-            CloseHandle(self.0);
-        }
+        unsafe { CloseHandle(self.0) };
     }
 }
 
-#[cfg(windows)]
 pub fn startup_message(message: &str) {
-    #[link(name = "user32")]
-    extern "system" {
-        fn MessageBoxW(
-            window: *mut std::ffi::c_void,
-            text: *const u16,
-            title: *const u16,
-            kind: u32,
-        ) -> i32;
-    }
-    let text: Vec<_> = message.encode_utf16().chain(Some(0)).collect();
-    let title: Vec<_> = "GPU Tuner".encode_utf16().chain(Some(0)).collect();
     unsafe {
-        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), 0x40);
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wide(message).as_ptr(),
+            wide("GPU Tuner").as_ptr(),
+            MB_ICONINFORMATION,
+        );
     }
 }
 
-#[cfg(all(test, windows))]
-mod instance_tests {
+#[cfg(test)]
+mod tests {
     use super::*;
     #[test]
     fn guard_excludes_second_instance_and_releases_on_drop() {
@@ -138,7 +176,7 @@ mod instance_tests {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "platform::instance_tests::guard_excludes_second_instance_and_releases_on_drop",
+                "platform::tests::guard_excludes_second_instance_and_releases_on_drop",
             ])
             .env("GPU_TUNER_MUTEX_TEST_NAME", &name)
             .output()
@@ -150,5 +188,15 @@ mod instance_tests {
         );
         drop(first);
         assert!(InstanceGuard::acquire(&name).unwrap().is_some());
+    }
+
+    #[test]
+    fn formats_timestamps() {
+        let utc = utc_timestamp();
+        assert_eq!((utc.len(), &utc[10..11], &utc[23..]), (24, "T", "Z"));
+        assert_eq!(local_clock().len(), 8);
+        assert_eq!(local_time(&utc).len(), 19);
+        assert_eq!(local_time("2026-10-04T21:59:29.38+00:00").len(), 19);
+        assert_eq!(local_time("not a time"), "not a time");
     }
 }

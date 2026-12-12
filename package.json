@@ -1,32 +1,20 @@
 {
   "name": "gpu-tuner",
-  "version": "0.1.8",
+  "version": "0.2.0",
   "author": "oscar666123",
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc && vite build",
-    "tauri": "tauri",
-    "tauri dev": "tauri dev",
-    "tauri build": "tauri build",
-    "tauri build:exe": "tauri build --no-bundle",
-    "test": "node --test tests/*.test.cjs"
-  },
-  "dependencies": {
-    "@tauri-apps/api": "^2.0.0",
-    "lucide-react": "^0.468.0",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1",
-    "recharts": "^2.12.7"
+    "dev": "cargo run --manifest-path src-tauri/Cargo.toml",
+    "build": "cargo build --manifest-path src-tauri/Cargo.toml --release --locked",
+    "test": "cargo test --manifest-path src-tauri/Cargo.toml --features test-harness --locked",
+    "bundle": "npm run build && tauri bundle --ci",
+    "tauri": "npm run",
+    "tauri dev": "npm run dev",
+    "tauri build": "npm run bundle",
+    "tauri build:exe": "npm run build"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.0.0",
-    "@types/react": "^18.3.3",
-    "@types/react-dom": "^18.3.0",
-    "@vitejs/plugin-react": "^4.3.1",
-    "react-test-renderer": "^18.3.1",
-    "typescript": "^5.5.4",
-    "vite": "^5.4.0"
+    "@tauri-apps/cli": "^2.0.0"
   }
 }

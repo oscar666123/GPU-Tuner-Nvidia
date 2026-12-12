@@ -1,0 +1,147 @@
+#include <windows.h>
+#include <commctrl.h>
+
+1 RT_MANIFEST "gpu-tuner.manifest"
+1 ICON "icons/icon.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904b0"
+  BEGIN
+   VALUE "ProductName", "GPU Tuner\0"
+   VALUE "FileDescription", "GPU Tuner\0"
+   VALUE "FileVersion", "0.2.0\0"
+   VALUE "CompanyName", "oscar666123\0"
+  END
+ END
+END
+
+#define TAB(label, id, x) CONTROL label, id, "Button", BS_OWNERDRAW | WS_TABSTOP, x, 28, 92, 18
+#define ACTION(label, id, x, y, w) CONTROL label, id, "Button", BS_OWNERDRAW | WS_TABSTOP, x, y, w, 18
+#define TITLE(label, id, x, y, w) LTEXT label, id, x, y, w, 14, SS_NOPREFIX | SS_CENTERIMAGE | SS_ENDELLIPSIS
+
+100 DIALOGEX 0, 0, 480, 306
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN
+EXSTYLE WS_EX_CONTROLPARENT
+CAPTION "GPU Tuner"
+FONT 9, "Segoe UI"
+BEGIN
+ TITLE("GPU Tuner", 12, 10, 7, 82)
+ COMBOBOX 10, 96, 7, 254, 90, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+ CONTROL "", 13, "STATIC", SS_OWNERDRAW, 359, 5, 111, 18
+ TAB("&Dashboard", 20, 10)
+ TAB("&Tuning", 21, 102)
+ TAB("&Profiles", 22, 194)
+ TAB("&Safety", 23, 286)
+ TAB("&Logs", 24, 378)
+ LTEXT "", 11, 10, 280, 460, 22, SS_NOPREFIX | SS_ENDELLIPSIS
+END
+
+#define PAGE DS_CONTROL | DS_SETFONT | WS_CHILD | WS_CLIPCHILDREN
+
+101 DIALOGEX 0, 0, 460, 222
+STYLE PAGE
+FONT 9, "Segoe UI"
+#define TILE(id, x, y, h) CONTROL "", id, "STATIC", SS_OWNERDRAW, x, y, 109, h
+BEGIN
+ TITLE("Detecting graphics cards...", 1000, 0, 0, 202)
+ RTEXT "", 1003, 205, 0, 255, 14, SS_CENTERIMAGE | SS_NOPREFIX | SS_ENDELLIPSIS
+ TILE(1010, 0, 18, 42)
+ TILE(1011, 117, 18, 42)
+ TILE(1012, 234, 18, 42)
+ TILE(1013, 351, 18, 42)
+ TILE(1014, 0, 65, 32)
+ TILE(1015, 117, 65, 32)
+ TILE(1016, 234, 65, 32)
+ TILE(1017, 351, 65, 32)
+ CONTROL "", 1001, "STATIC", SS_OWNERDRAW | SS_NOTIFY, 0, 103, 460, 104
+ LTEXT "", 1002, 1, 209, 458, 12, SS_NOPREFIX | SS_CENTERIMAGE
+END
+
+#define ROW(n, label, y) AUTOCHECKBOX label, 200+n, 0,y,103,14 \
+ CONTROL "", 210+n, TRACKBAR_CLASS, TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 108,y,171,14 \
+ EDITTEXT 220+n, 288,y,58,14, ES_AUTOHSCROLL | ES_CENTER \
+ LTEXT "", 230+n, 360,y,100,14, SS_CENTERIMAGE
+
+102 DIALOGEX 0, 0, 460, 222
+STYLE PAGE
+FONT 9, "Segoe UI"
+BEGIN
+ TITLE("Select settings to apply", 243, 0, 0, 220)
+ CTEXT "Target", -1, 288, 0, 58, 14, SS_CENTERIMAGE
+ LTEXT "Allowed range", -1, 360, 0, 100, 14, SS_CENTERIMAGE
+ ROW(0, "Power limit (W)", 20)
+ ROW(1, "Core clock (MHz)", 42)
+ ROW(2, "Memory clock (MHz)", 64)
+ ROW(3, "Core offset (MHz)", 86)
+ ROW(4, "Memory offset (MHz)", 108)
+ ACTION("&Apply selected", 240, 0, 132, 105)
+ LTEXT "", 244, 114, 132, 222, 18, SS_CENTERIMAGE
+ ACTION("&Restore all defaults", 241, 349, 132, 111)
+ TITLE("Driver support", 245, 0, 157, 460)
+ EDITTEXT 242, 0, 175, 460, 44, ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL
+END
+
+103 DIALOGEX 0, 0, 460, 222
+STYLE PAGE
+FONT 9, "Segoe UI"
+BEGIN
+ TITLE("Saved profiles", 306, 0, 0, 184)
+ LISTBOX 300, 0, 21, 184, 130, LBS_NOTIFY | WS_VSCROLL | WS_TABSTOP | LBS_NOINTEGRALHEIGHT
+ ACTION("Load", 301, 0, 158, 88)
+ ACTION("Delete", 302, 96, 158, 88)
+ ACTION("Apply saved profile", 305, 0, 184, 184)
+ TITLE("Profile editor", 307, 206, 0, 254)
+ LTEXT "Name", -1, 206, 21, 100, 15, SS_CENTERIMAGE
+ EDITTEXT 303, 315, 21, 145, 15, ES_AUTOHSCROLL
+ LTEXT "Power limit (W)", -1, 206, 44, 103, 15, SS_CENTERIMAGE
+ EDITTEXT 310, 315, 44, 145, 15, ES_AUTOHSCROLL
+ LTEXT "Core clock (MHz)", -1, 206, 67, 103, 15, SS_CENTERIMAGE
+ EDITTEXT 311, 315, 67, 145, 15, ES_AUTOHSCROLL
+ LTEXT "Memory clock (MHz)", -1, 206, 90, 103, 15, SS_CENTERIMAGE
+ EDITTEXT 312, 315, 90, 145, 15, ES_AUTOHSCROLL
+ LTEXT "Core offset (MHz)", -1, 206, 113, 103, 15, SS_CENTERIMAGE
+ EDITTEXT 313, 315, 113, 145, 15, ES_AUTOHSCROLL
+ LTEXT "Memory offset (MHz)", -1, 206, 136, 103, 15, SS_CENTERIMAGE
+ EDITTEXT 314, 315, 136, 145, 15, ES_AUTOHSCROLL
+ LTEXT "Leave a field blank to keep its current setting.", 308, 206, 158, 254, 18, SS_CENTERIMAGE
+ ACTION("Save profile", 304, 206, 184, 113)
+ LTEXT "", 309, 0, 208, 460, 13, SS_CENTERIMAGE | SS_NOPREFIX | SS_ENDELLIPSIS
+END
+
+104 DIALOGEX 0, 0, 460, 222
+STYLE PAGE
+FONT 9, "Segoe UI"
+BEGIN
+ TITLE("Thermal protection", 404, 0, 0, 460)
+ LTEXT "GPU Tuner checks every detected GPU once a second while the app is open.", 405, 0, 19, 460, 14
+ LTEXT "Threshold (60 - 95 C)", -1, 0, 42, 114, 16, SS_CENTERIMAGE
+ CONTROL "", 403, TRACKBAR_CLASS, TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 116, 42, 174, 16
+ EDITTEXT 400, 302, 42, 42, 15, ES_NUMBER | ES_CENTER
+ ACTION("Set threshold", 401, 355, 40, 105)
+ LTEXT "Use Set threshold to activate your changes for this session.", 406, 0, 66, 460, 14
+ ACTION("Check selected GPU now", 402, 0, 88, 144)
+ TITLE("Automatic recovery", 407, 0, 121, 460)
+ LTEXT "At or above the threshold, GPU Tuner resets clocks and offsets on the hot GPU and keeps its power limit.", -1, 0, 140, 460, 24
+ TITLE("Manual reset", 408, 0, 168, 460)
+ LTEXT "Restore all defaults on the Tuning tab also resets the power limit. Check stability after each change.", -1, 0, 187, 460, 26
+END
+
+105 DIALOGEX 0, 0, 460, 222
+STYLE PAGE
+FONT 9, "Segoe UI"
+BEGIN
+ TITLE("Activity log", 505, 0, 0, 200)
+ RTEXT "", 506, 200, 0, 260, 14, SS_CENTERIMAGE
+ EDITTEXT 500, 0, 21, 460, 170, ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_HSCROLL | ES_AUTOVSCROLL | ES_AUTOHSCROLL
+ ACTION("Refresh", 501, 0, 200, 82)
+ ACTION("Newer", 502, 90, 200, 82)
+ ACTION("Older", 503, 180, 200, 82)
+ ACTION("Clear logs", 504, 365, 200, 95)
+END

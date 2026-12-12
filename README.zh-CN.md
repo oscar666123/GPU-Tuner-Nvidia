@@ -8,48 +8,37 @@ English documentation: [README.md](README.md)
 
 ## 功能
 
-- 实时监控 NVIDIA GPU：温度、使用率、频率、功耗和显存
-- 安全写入 Power Limit、核心定频、显存定频和 clock offset
-- 每个调参项都有独立勾选框，Apply 只写入选中的项目
-- 本地 JSON profiles，用于保存和应用调参值
-- 温度保护 reset 和本地 API 日志
-- 支持 Windows EXE、NSIS、MSI 构建
+- 仪表盘每秒刷新一次。温度条以当前温控阈值为上限，功耗条以当前功耗限制为上限。无法读取的功耗数据会显示 N/A。
+- 趋势图保留最近 60 次采样，显示本地时间和峰值。最右侧是最新读数，悬停可查看具体数值。采样中断达到 3 秒后清空过期读数。
+- 顶栏显示当前生效的温控阈值。在 Safety 页拖动滑块或输入数值后，点击 **Set threshold** 才会生效，退出后恢复默认值。
+- 每张卡独立执行温控检查，切换页面或打开确认弹窗时继续运行。过热恢复时保留当前功耗限制。
+- 勾选功耗、锁频或偏移后按项应用，也可恢复所选 GPU 的全部默认设置。
+- 本地 JSON 配置按 GPU UUID 绑定。留空的字段会跳过，显式填写的零偏移会写入。
+- 支持查看、翻页和清空本地操作日志。
 
-## 系统要求
+![GPU Tuner 仪表盘，使用模拟读数](assets/dashboard.png)
 
-- Windows 10 或 Windows 11
-- NVIDIA GPU 和较新的 NVIDIA Driver
-- `nvml.dll` 和 `nvapi64.dll`
-- 写入调参项需要管理员权限
+预览图使用模拟数据。
 
-开发环境需要 Node.js 18+、Rust stable、Visual Studio Build Tools，并安装 Desktop C++ workload。
+## 运行与构建
 
-## 使用
+支持 Windows 10 和 11，需要 NVIDIA 驱动。构建需要 Rust stable、MSVC C++ Build Tools 和 Windows SDK。程序使用 Win32 控件并从系统驱动加载 NVML 和 NVAPI。
 
 ```powershell
-npm install
-npm run tauri dev
+cargo build --release --locked --manifest-path src-tauri/Cargo.toml
+.\src-tauri\target\release\gpu-tuner.exe
 ```
 
-构建独立 EXE：
+独立 EXE 启动时请求管理员权限。旧版本的配置和日志可直接沿用。
+
+需要 NSIS 或 MSI 安装包时，安装可选的打包工具并执行以下命令。
 
 ```powershell
-npm run "tauri build:exe"
+npm ci
+npm run bundle
 ```
 
-构建安装包：
-
-```powershell
-npm run tauri build
-```
-
-输出位置：
-
-```text
-src-tauri\target\release\gpu-tuner.exe
-src-tauri\target\release\bundle\nsis
-src-tauri\target\release\bundle\msi
-```
+安装包位于 `src-tauri/target/release/bundle/`。
 
 ## 安全说明
 

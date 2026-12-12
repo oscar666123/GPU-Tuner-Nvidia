@@ -1,9 +1,10 @@
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
+
+const MAX_LOG_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntry {
@@ -11,10 +12,10 @@ pub struct LogEntry {
     pub level: String,
     pub action: String,
     pub success: bool,
-    pub code: Option<String>,
     pub message: String,
 }
 
+/// JSON-lines log with one rotated file. Writes come from several threads.
 pub struct LogStore {
     path: PathBuf,
     lock: Mutex<()>,
@@ -22,79 +23,59 @@ pub struct LogStore {
 }
 
 impl LogStore {
-    pub fn new(app_name: &str) -> Self {
-        let mut dir = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
-        dir.push(app_name);
+    pub fn new() -> Self {
+        Self::at(crate::platform::data_dir().join("gpu-tuner.log"))
+    }
+
+    fn at(path: PathBuf) -> Self {
         Self {
-            path: dir.join("gpu-tuner.log"),
+            path,
             lock: Mutex::new(()),
             warnings: Mutex::new(Vec::new()),
         }
     }
 
-    pub fn write(
-        &self,
-        level: &str,
-        action: &str,
-        success: bool,
-        code: Option<&str>,
-        message: &str,
-    ) -> Result<(), String> {
-        let _guard = self
-            .lock
-            .lock()
-            .map_err(|_| "Log lock was poisoned.".to_string())?;
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                format!(
-                    "Failed to create log directory {}: {error}",
-                    parent.display()
-                )
-            })?;
-        }
-        let entry = LogEntry {
-            timestamp: Utc::now().to_rfc3339(),
-            level: level.to_string(),
-            action: action.to_string(),
-            success,
-            code: code.map(ToOwned::to_owned),
-            message: message.chars().take(8192).collect(),
-        };
-        let line = serde_json::to_string(&entry)
-            .map_err(|error| format!("Failed to serialize log entry: {error}"))?;
-        if self
-            .path
-            .metadata()
-            .map(|m| m.len() >= MAX_LOG_BYTES)
-            .unwrap_or(false)
-        {
-            crate::platform::replace_file(&self.path, &self.path.with_extension("log.1"))
-                .map_err(|e| format!("Log rotation failed: {e}"))?;
-        }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|error| format!("Failed to open log file {}: {error}", self.path.display()))?;
-        writeln!(file, "{line}")
-            .map_err(|error| format!("Failed to write log file {}: {error}", self.path.display()))
+    fn rotated(&self) -> PathBuf {
+        self.path.with_extension("log.1")
     }
 
-    pub fn write_best_effort(
-        &self,
-        level: &str,
-        action: &str,
-        success: bool,
-        code: Option<&str>,
-        message: &str,
-    ) {
-        if let Err(error) = self.write(level, action, success, code, message) {
+    /// Append an entry. A failure is kept for `take_warnings` instead of being returned.
+    pub fn log(&self, action: &str, success: bool, message: &str) {
+        if let Err(error) = self.write(action, success, message) {
             if let Ok(mut warnings) = self.warnings.lock() {
                 if warnings.len() < 20 && !warnings.contains(&error) {
                     warnings.push(error);
                 }
             }
         }
+    }
+
+    fn write(&self, action: &str, success: bool, message: &str) -> Result<(), String> {
+        let _guard = self.lock.lock().map_err(|_| "Log lock was poisoned.")?;
+        let entry = LogEntry {
+            timestamp: crate::platform::utc_timestamp(),
+            level: if success { "info" } else { "error" }.into(),
+            action: action.into(),
+            success,
+            message: message.chars().take(8192).collect(),
+        };
+        let line = serde_json::to_string(&entry)
+            .map_err(|e| format!("Failed to serialize log entry: {e}"))?;
+        let failed =
+            |e: std::io::Error| format!("Failed to write log file {}: {e}", self.path.display());
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).map_err(failed)?;
+        }
+        if self.path.metadata().is_ok_and(|m| m.len() >= MAX_LOG_BYTES) {
+            crate::platform::replace_file(&self.path, &self.rotated())
+                .map_err(|e| format!("Log rotation failed: {e}"))?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(failed)?;
+        writeln!(file, "{line}").map_err(failed)
     }
 
     pub fn take_warnings(&self) -> Vec<String> {
@@ -104,94 +85,108 @@ impl LogStore {
             .unwrap_or_else(|_| vec!["Log warning store unavailable".into()])
     }
 
+    /// Newest-first page of at most `limit` entries after skipping `offset`.
     pub fn read(&self, offset: usize, limit: usize) -> Result<Vec<LogEntry>, String> {
         let _guard = self.lock.lock().map_err(|_| "Log lock was poisoned.")?;
-        let mut entries = Vec::new();
-        // Tail-read bounded bytes even for legacy logs created before rotation existed.
-        for path in [&self.path, &self.path.with_extension("log.1")] {
-            let mut file = match fs::File::open(path) {
+        let limit = limit.clamp(1, 200);
+        let mut skip = offset;
+        let mut entries = Vec::with_capacity(limit);
+        for path in [self.path.clone(), self.rotated()] {
+            let mut file = match fs::File::open(&path) {
                 Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => return Err(format!("Failed to open log: {e}")),
             };
+            // Read a bounded tail, even of legacy logs created before rotation existed. Include
+            // the preceding byte to recognize a record starting exactly at the cutoff.
             let len = file.metadata().map_err(|e| e.to_string())?.len();
-            let start = len.saturating_sub(MAX_LOG_BYTES);
-            file.seek(SeekFrom::Start(start))
+            file.seek(SeekFrom::Start(len.saturating_sub(MAX_LOG_BYTES + 1)))
                 .map_err(|e| e.to_string())?;
             let mut bytes = Vec::new();
-            file.take(MAX_LOG_BYTES)
-                .read_to_end(&mut bytes)
-                .map_err(|e| e.to_string())?;
+            file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
             let content = String::from_utf8_lossy(&bytes);
             let mut lines = content.lines();
-            if start > 0 {
+            if len > MAX_LOG_BYTES {
                 lines.next();
-            } // Discard a possibly partial first record.
-            let chunk: Vec<_> = lines
-                .filter_map(|line| serde_json::from_str::<LogEntry>(line).ok())
-                .collect();
-            entries.extend(chunk.into_iter().rev());
+            }
+            for entry in lines
+                .rev()
+                .filter_map(|line| serde_json::from_str(line).ok())
+            {
+                if skip > 0 {
+                    skip -= 1;
+                } else {
+                    entries.push(entry);
+                    if entries.len() == limit {
+                        return Ok(entries);
+                    }
+                }
+            }
         }
-        Ok(entries
-            .into_iter()
-            .skip(offset)
-            .take(limit.clamp(1, 200))
-            .collect())
+        Ok(entries)
     }
 
     pub fn clear(&self) -> Result<(), String> {
-        let _guard = self
-            .lock
-            .lock()
-            .map_err(|_| "Log lock was poisoned.".to_string())?;
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                format!(
-                    "Failed to create log directory {}: {error}",
-                    parent.display()
-                )
-            })?;
+        let _guard = self.lock.lock().map_err(|_| "Log lock was poisoned.")?;
+        for path in [self.rotated(), self.path.clone()] {
+            match fs::remove_file(&path) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    return Err(format!("Failed to clear log {}: {e}", path.display()))
+                }
+                _ => {}
+            }
         }
-        let backup = self.path.with_extension("log.1");
-        match fs::remove_file(backup) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("Failed to clear rotated log: {e}")),
-        }
-        fs::write(&self.path, "")
-            .map_err(|error| format!("Failed to clear log file {}: {error}", self.path.display()))
+        Ok(())
     }
 }
-
-const MAX_LOG_BYTES: u64 = 1024 * 1024;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn paginates_across_files_and_keeps_a_record_at_the_tail_boundary() {
+        let dir = std::env::temp_dir().join(format!("gpu-log-page-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = LogStore::at(dir.join("test.log"));
+        // Old entries also carried a `code` field; it is ignored when read.
+        let line = |action: &str| {
+            format!(
+                r#"{{"timestamp":"","level":"info","action":"{action}","success":true,"code":null,"message":""}}"#
+            )
+        };
+        // Pad the oldest complete entry with JSON whitespace to place it exactly at the cutoff.
+        let tail = format!("{}\ninvalid\n{}\n", line("middle"), line("newest"));
+        let padding = " ".repeat(MAX_LOG_BYTES as usize - tail.len());
+        fs::write(&store.path, format!("earlier\n{padding}{tail}")).unwrap();
+        fs::write(store.rotated(), line("oldest")).unwrap();
+        let actions: Vec<_> = store
+            .read(1, 2)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.action)
+            .collect();
+        assert_eq!(actions, ["middle", "oldest"]);
+        assert!(store.read(usize::MAX, 1).unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn rotates_pages_and_reports_logging_failure() {
         let dir = std::env::temp_dir().join(format!("gpu-log-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let store = LogStore {
-            path: dir.join("test.log"),
-            lock: Mutex::new(()),
-            warnings: Mutex::new(Vec::new()),
-        };
+        let store = LogStore::at(dir.join("test.log"));
         for i in 0..300 {
             store
-                .write("info", &i.to_string(), true, None, &"x".repeat(8192))
+                .write(&i.to_string(), true, &"x".repeat(8192))
                 .unwrap();
         }
-        assert!(store.path.with_extension("log.1").exists());
-        let first = store.read(0, 3).unwrap();
-        assert_eq!(first[0].action, "299");
+        assert!(store.rotated().exists());
+        assert_eq!(store.read(0, 3).unwrap()[0].action, "299");
         assert_eq!(store.read(3, 2).unwrap()[0].action, "296");
         assert!(store.read(0, usize::MAX).unwrap().len() <= 200);
         store.clear().unwrap();
         assert!(store.read(0, 200).unwrap().is_empty());
-        fs::remove_file(&store.path).unwrap();
         fs::create_dir(&store.path).unwrap();
-        store.write_best_effort("info", "completed", true, None, "write already succeeded");
+        store.log("completed", true, "write already succeeded");
         assert_eq!(store.take_warnings().len(), 1);
         assert!(store.take_warnings().is_empty());
         fs::remove_dir_all(dir).unwrap();

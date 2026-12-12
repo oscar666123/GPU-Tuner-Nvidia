@@ -3,14 +3,21 @@ fn main() {
     if testing && std::env::var("PROFILE").as_deref() != Ok("debug") {
         panic!("test-harness is restricted to debug builds");
     }
+    let manifest = include_str!("app.manifest");
     let manifest = if testing {
-        include_str!("app.manifest").replace("requireAdministrator", "asInvoker")
+        manifest.replace("requireAdministrator", "asInvoker")
     } else {
-        include_str!("app.manifest").to_string()
+        manifest.to_owned()
     };
-    let windows = tauri_build::WindowsAttributes::new()
-        .app_manifest(manifest)
-        .window_icon_path("icons/icon.ico");
-    let attributes = tauri_build::Attributes::new().windows_attributes(windows);
-    tauri_build::try_build(attributes).expect("failed to run tauri build script");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("gpu-tuner.manifest"), manifest).unwrap();
+    for path in ["desktop.rc", "app.manifest", "icons/icon.ico"] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    embed_resource::compile_for_everything(
+        "desktop.rc",
+        embed_resource::ParamsMacrosAndIncludeDirs(embed_resource::NONE, [out.as_os_str()]),
+    )
+    .manifest_required()
+    .expect("Windows desktop resources");
 }

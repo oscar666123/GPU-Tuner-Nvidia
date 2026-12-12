@@ -1,28 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "GPU Tuner",
-  "version": "0.1.8",
+  "version": "0.2.0",
   "identifier": "com.gputuner.desktop",
-  "build": {
-    "beforeDevCommand": "npm run dev",
-    "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
-    "frontendDist": "../dist"
-  },
-  "app": {
-    "windows": [
-      {
-        "title": "GPU Tuner",
-        "width": 1280,
-        "height": 820,
-        "minWidth": 960,
-        "minHeight": 680
-      }
-    ],
-    "security": {
-      "csp": null
-    }
-  },
   "bundle": {
     "active": true,
     "targets": [
@@ -41,6 +21,9 @@
       "nsis": {
         "installerIcon": "icons/icon.ico",
         "installerHooks": "nsis/desktop-shortcut-options.nsh"
+      },
+      "webviewInstallMode": {
+        "type": "skip"
       }
     }
   }

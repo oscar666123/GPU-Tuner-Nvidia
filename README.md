@@ -8,48 +8,37 @@ GPU Tuner is a Windows app by **oscar666123** for monitoring NVIDIA GPUs and app
 
 ## Features
 
-- Realtime NVIDIA GPU telemetry: temperature, utilization, clocks, power, and memory
-- Guarded tuning for power limit, locked core clock, locked memory clock, and clock offsets
-- Per-setting checkboxes, so Apply only writes selected values
-- Local JSON profiles for saving and applying tuning values
-- Temperature safety reset and local API logs
-- Windows EXE, NSIS, and MSI builds
+- The native Windows dashboard refreshes once a second. Temperature and power bars show the fraction of the active threshold and power limit. Missing power readings show N/A.
+- The chart shows the latest 60 samples, local timestamps and peaks. Hover to inspect a reading. A gap of three seconds clears stale readings.
+- The header shows the active temperature threshold. In Safety, drag the slider or type a value, then click **Set threshold** to apply it for this session.
+- Per-GPU thermal protection runs on every page and while confirmation dialogs are open. Automatic recovery preserves the current power limit.
+- Apply selected power, locked-clock and offset settings, or restore all defaults for the selected GPU.
+- Save, review and apply UUID-bound JSON profiles. Blank settings are skipped and a zero offset is explicit.
+- View, page through and clear the local API logs.
 
-## Requirements
+![GPU Tuner dashboard with simulated readings](assets/dashboard.png)
 
-- Windows 10 or Windows 11
-- NVIDIA GPU and recent NVIDIA Driver
-- `nvml.dll` and `nvapi64.dll`
-- Administrator privileges for tuning writes
+The preview uses simulated data.
 
-Development requires Node.js 18+, Rust stable, and Visual Studio Build Tools with the Desktop C++ workload.
+## Requirements and build
 
-## Usage
+Use Windows 10 or 11 with an NVIDIA driver. Building requires stable Rust, the MSVC C++ build tools and Windows SDK. The executable uses Win32 controls and loads NVML and NVAPI from the system driver.
 
 ```powershell
-npm install
-npm run tauri dev
+cargo build --release --locked --manifest-path src-tauri/Cargo.toml
+.\src-tauri\target\release\gpu-tuner.exe
 ```
 
-Build standalone EXE:
+The standalone executable requests administrator rights. Existing profiles and logs use the same local data directory as v0.1.8.
+
+To package the EXE as NSIS and MSI installers, install the optional packaging CLI and run:
 
 ```powershell
-npm run "tauri build:exe"
+npm ci
+npm run bundle
 ```
 
-Build installers:
-
-```powershell
-npm run tauri build
-```
-
-Outputs:
-
-```text
-src-tauri\target\release\gpu-tuner.exe
-src-tauri\target\release\bundle\nsis
-src-tauri\target\release\bundle\msi
-```
+Installers are written under `src-tauri/target/release/bundle/`.
 
 ## Safety
 
@@ -75,4 +64,4 @@ Created by **oscar666123**.
 
 ## Validation
 
-See [repair and validation notes](TESTING.zh-CN.md) for test commands, UUID profile migration, thermal monitoring scope, and remaining dependency advisories.
+See [repair and validation notes](TESTING.zh-CN.md) for native test commands, hardware checks, and previous release notes.

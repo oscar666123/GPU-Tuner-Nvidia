@@ -1,3 +1,14 @@
+# GPU Tuner v0.2.0
+
+- Replaced the web interface and JavaScript temperature monitor with native Windows dialogs and Rust workers. Cargo builds the standalone executable. The optional installer tooling can still produce NSIS and MSI packages.
+- Kept UUID-bound profiles, local logs, per-setting confirmation, independent thermal recovery and the separate full defaults reset.
+- Reuse driver sessions across reads. Reopen a session after a read error. A blocked telemetry request runs independently of thermal checks.
+- The dashboard keeps up to 60 samples and shows local times and peaks. It clears stale readings after a three-second gap. Workers wake the UI as soon as a result is ready.
+- Unavailable power readings show N/A. If the current power limit cannot be read, the tuning field stays blank until the user supplies a value.
+- The header shows the active threshold. Slider and keyboard edits both require Set threshold. The confirmation dialog includes units for each setting.
+- Light theme with page tabs that mark the active page, stat cards for live telemetry and a flicker-free chart with a legend and hover marker. Logs show local time in aligned columns; long clock step lists are summarized.
+- Dropped the chrono, dirs and libloading dependencies and the GPU model types kept only for the old web bridge. Saving a profile no longer queries the driver.
+
 # GPU Tuner v0.1.8
 
 Safety and reliability fixes for Windows NVIDIA GPU tuning.

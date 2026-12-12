@@ -1,140 +1,91 @@
-use chrono::Utc;
+use crate::gpu::models::Settings;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
     pub name: String,
+    /// Informational; the UUID identifies the GPU.
     pub gpu_index: u32,
     #[serde(default)]
     pub gpu_uuid: Option<String>,
-    pub power_limit_watts: Option<f64>,
-    pub core_clock_mhz: Option<u32>,
-    pub memory_clock_mhz: Option<u32>,
-    pub core_clock_offset_mhz: Option<i32>,
-    pub memory_clock_offset_mhz: Option<i32>,
+    #[serde(flatten)]
+    pub settings: Settings,
     pub created_at: String,
     pub updated_at: String,
 }
 
+/// Profiles kept in one JSON file. Only the UI thread uses the store.
 pub struct ProfileStore {
     path: PathBuf,
-    lock: Mutex<()>,
 }
 
 impl ProfileStore {
-    pub fn new(app_name: &str) -> Self {
-        let mut dir = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
-        dir.push(app_name);
+    pub fn new() -> Self {
         Self {
-            path: dir.join("profiles.json"),
-            lock: Mutex::new(()),
+            path: crate::platform::data_dir().join("profiles.json"),
         }
     }
 
     pub fn list(&self) -> Result<Vec<Profile>, String> {
-        let _guard = self
-            .lock
-            .lock()
-            .map_err(|_| "Profile lock was poisoned.".to_string())?;
-        self.read_unlocked()
+        let content = match fs::read_to_string(&self.path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(format!(
+                    "Failed to read profiles file {}: {e}",
+                    self.path.display()
+                ))
+            }
+        };
+        serde_json::from_str(&content).map_err(|e| format!("Failed to parse profiles JSON: {e}"))
     }
 
-    pub fn load(&self, name: &str) -> Result<Profile, String> {
-        self.list()?
-            .into_iter()
-            .find(|profile| profile.name == name)
-            .ok_or_else(|| format!("Profile '{name}' was not found."))
-    }
-
+    /// Insert or replace the profile with the same name, keeping its creation time.
     pub fn save(&self, mut profile: Profile) -> Result<(), String> {
-        if profile.name.trim().is_empty() {
-            return Err("Profile name is required.".to_string());
+        let mut profiles = self.list()?;
+        let now = crate::platform::utc_timestamp();
+        profile.updated_at = now.clone();
+        match profiles.iter_mut().find(|p| p.name == profile.name) {
+            Some(existing) => {
+                profile.created_at = std::mem::take(&mut existing.created_at);
+                *existing = profile;
+            }
+            None => {
+                profile.created_at = now;
+                profiles.push(profile);
+            }
         }
-        let _guard = self
-            .lock
-            .lock()
-            .map_err(|_| "Profile lock was poisoned.".to_string())?;
-        let mut profiles = self.read_unlocked()?;
-        let now = Utc::now().to_rfc3339();
-        if profile.created_at.trim().is_empty() {
-            profile.created_at = now.clone();
-        }
-        profile.updated_at = now;
-
-        if let Some(existing) = profiles.iter_mut().find(|item| item.name == profile.name) {
-            profile.created_at = existing.created_at.clone();
-            *existing = profile;
-        } else {
-            profiles.push(profile);
-        }
-        self.write_unlocked(&profiles)
+        self.write(&profiles)
     }
 
     pub fn delete(&self, name: &str) -> Result<(), String> {
-        let _guard = self
-            .lock
-            .lock()
-            .map_err(|_| "Profile lock was poisoned.".to_string())?;
-        let mut profiles = self.read_unlocked()?;
-        let original_len = profiles.len();
+        let mut profiles = self.list()?;
+        let count = profiles.len();
         profiles.retain(|profile| profile.name != name);
-        if profiles.len() == original_len {
+        if profiles.len() == count {
             return Err(format!("Profile '{name}' was not found."));
         }
-        self.write_unlocked(&profiles)
+        self.write(&profiles)
     }
 
-    fn read_unlocked(&self) -> Result<Vec<Profile>, String> {
-        if !self.path.exists() {
-            return Ok(Vec::new());
-        }
-        let content = fs::read_to_string(&self.path).map_err(|error| {
-            format!(
-                "Failed to read profiles file {}: {error}",
-                self.path.display()
-            )
-        })?;
-        serde_json::from_str(&content)
-            .map_err(|error| format!("Failed to parse profiles JSON: {error}"))
-    }
-
-    fn write_unlocked(&self, profiles: &[Profile]) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                format!(
-                    "Failed to create profile directory {}: {error}",
-                    parent.display()
-                )
-            })?;
-        }
+    fn write(&self, profiles: &[Profile]) -> Result<(), String> {
         let content = serde_json::to_string_pretty(profiles)
-            .map_err(|error| format!("Failed to serialize profiles: {error}"))?;
-        atomic_write(&self.path, content.as_bytes()).map_err(|error| {
-            format!(
-                "Failed to write profiles file {}: {error}",
-                self.path.display()
-            )
-        })
+            .map_err(|e| format!("Failed to serialize profiles: {e}"))?;
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        atomic_write(&self.path, content.as_bytes())
+            .map_err(|e| format!("Failed to write profiles file {}: {e}", self.path.display()))
     }
 }
 
-fn atomic_write(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let temp = path.with_extension(format!(
-        "{}.{}.tmp",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
+fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     let outcome = (|| {
+        let mut file = fs::File::create(&temp)?;
         file.write_all(content)?;
         file.sync_all()?;
         drop(file);
@@ -158,24 +109,27 @@ mod tests {
         atomic_write(&path, b"new").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
         // An open handle with no sharing makes Windows reject replacement.
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            let held = fs::OpenOptions::new()
-                .read(true)
-                .share_mode(0)
-                .open(&path)
-                .unwrap();
-            assert!(atomic_write(&path, b"broken").is_err());
-            drop(held);
-            assert_eq!(fs::read(&path).unwrap(), b"new");
-        }
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(atomic_write(&path, b"broken").is_err());
+        drop(held);
+        assert_eq!(fs::read(&path).unwrap(), b"new");
         fs::remove_dir_all(dir).unwrap();
     }
+
     #[test]
-    fn old_profiles_load_with_missing_uuid() {
-        let json = r#"{"name":"old","gpu_index":0,"created_at":"","updated_at":""}"#;
+    fn keeps_the_file_format_and_loads_old_profiles() {
+        let json = r#"{"name":"old","gpu_index":0,"created_at":"","updated_at":"","core_clock_offset_mhz":0}"#;
         let profile: Profile = serde_json::from_str(json).unwrap();
         assert!(profile.gpu_uuid.is_none());
+        assert_eq!(profile.settings.core_clock_offset_mhz, Some(0));
+        assert_eq!(profile.settings.power_limit_watts, None);
+        let saved = serde_json::to_value(&profile).unwrap();
+        assert_eq!(saved["core_clock_offset_mhz"], 0);
+        assert!(saved["power_limit_watts"].is_null());
     }
 }

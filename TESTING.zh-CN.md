@@ -1,4 +1,34 @@
-# 修复验证记录（2026-09-15）
+# v0.2.0 原生 Rust 版验证
+
+在带 Windows SDK 的 MSVC Rust 环境中执行以下命令。前两条只需构建工具，第三条会读取本机 NVIDIA 显卡。
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml --locked --features test-harness
+cargo clippy --manifest-path src-tauri/Cargo.toml --locked --features test-harness --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml --locked --features test-harness hardware_read_only -- --ignored --nocapture
+cargo build --manifest-path src-tauri/Cargo.toml --locked --release
+```
+
+原生窗口测试从 EXE 资源创建五个页面，操作真实复选框、滑块和编辑框，检查切卡后旧数据的处理。后台测试覆盖单卡卡顿、多卡隔离、关闭后迟到的温度、阈值边界、冷却时间、配置兼容和日志分页。驱动写入路径使用模拟结果验证。
+
+只读硬件测试按 UUID 检查遥测和能力查询，在一次无效 UUID 读取后重建 NVML 会话，并比较 15 次新建会话与复用会话查询的中位耗时。此计时包含驱动缓存效果。发布构建使用管理员清单，普通权限的测试清单仅用于 debug 测试。
+
+### 本次界面优化验证
+
+- 19 项常规测试及 1 项 RTX 5070 Ti 只读测试通过。新增覆盖图表定位、进度条边界、缺失功耗、遥测过期、后台消息唤醒，并检查温控草稿和有效值的分离。
+- 用模拟数据渲染五个原生页面，检查标签、进度条、时间轴、按钮和输入框。README 中的截图来自模拟数据。
+- 格式检查、Clippy 严格检查、独立版 Release 构建通过。未执行真实调参、超温恢复或安装包更新。
+
+### 上一版原生界面验证结果
+
+- 16 项测试通过，包含 RTX 5070 Ti 只读检查（NVML 能力、时钟档位和 NVAPI P0 偏移范围）。15 次连续温度读取的中位耗时为每次新建会话 15.65 ms，复用会话 1.1 µs。应用仍按约 1 秒间隔采样。
+- 以 debug 测试清单启动界面，逐页截图核对主题、页签高亮、统计卡片、图表悬停标记和日志列对齐。
+- x64 GUI 发布 EXE 为 787,456 字节。已从 PE 资源核对管理员清单、图标、主窗口和五个页面。
+- MSI 中的 EXE 与独立版 SHA-256 一致。本次环境无法使用 Windows Installer 服务，MSI 在跳过 ICE 后链接，安装和卸载流程尚待实机验证。NSIS 编译器在本机受限环境启动时返回 Windows 错误 623。
+
+## v0.1.8 历史记录
+
+### 修复验证记录（2026-09-15）
 
 ## 本次修复
 

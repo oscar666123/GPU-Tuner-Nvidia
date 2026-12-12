@@ -1,0 +1,73 @@
+name: Publish GPU Tuner v0.2.0
+on:
+  push:
+    branches: ['release/v0.2.0']
+permissions:
+  contents: write
+concurrency: gpu-tuner-v0.2.0
+jobs:
+  release:
+    if: github.repository == 'oscar666123/GPU-Tuner-Nvidia' && github.event.created
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      SOURCE_SHA: 'f7903de1e4f3542605562f1b37cc3eff0ac0ccdf'
+      GH_REPO: 'oscar666123/GPU-Tuner-Nvidia'
+    steps:
+      - name: Check out the exact public release commit
+        shell: pwsh
+        run: |
+          git init .
+          if ($LASTEXITCODE) { exit 1 }
+          git fetch --depth 1 https://github.com/oscar666123/GPU-Tuner-Nvidia.git $env:SOURCE_SHA
+          if ($LASTEXITCODE) { exit 1 }
+          git checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -or (git rev-parse HEAD) -ne $env:SOURCE_SHA) { exit 1 }
+      - name: Test and build the Windows x64 executable
+        shell: pwsh
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml --locked --features test-harness
+          if ($LASTEXITCODE) { exit 1 }
+          cargo build --manifest-path src-tauri/Cargo.toml --locked --release
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item src-tauri/target/release/gpu-tuner.exe .
+          if ((Get-Item gpu-tuner.exe).VersionInfo.FileVersion -ne '0.2.0') { throw 'Unexpected executable version' }
+          $hash = (Get-FileHash gpu-tuner.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  gpu-tuner.exe" | Set-Content SHA256SUMS.txt -Encoding ascii
+          Get-Content SHA256SUMS.txt
+      - name: Publish v0.2.0 with checksums and verify the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          @'
+          GPU Tuner now runs as a native Rust application on Windows 10 and 11 x64. Download **gpu-tuner.exe** below and run it as administrator with an NVIDIA driver installed. No installer is required.
+          
+          ## What's new
+          
+          - The dashboard refreshes every second. Hover over the chart to inspect timestamps, temperature and GPU usage across the last 60 samples. Peaks appear above the chart.
+          - The interface updates as soon as readings arrive. Stale readings clear after a three-second gap. Unavailable power readings display **N/A**.
+          - The header shows the active thermal threshold. Select **Set threshold** to confirm a new value for this session.
+          - Tuning confirmations show units. Existing profiles and logs remain compatible with v0.1.8.
+          
+          ## Safety and validation
+          
+          Thermal protection runs while GPU Tuner is open. Automatic recovery preserves the power limit. **Restore all defaults** resets it too. Make small changes and check stability after each change.
+          
+          19 automated checks and a read-only RTX 5070 Ti test passed. Hardware tuning writes and actual overtemperature recovery remain untested.
+          
+          Use **SHA256SUMS.txt** to verify the standalone executable.
+          
+          [Full changelog](https://github.com/oscar666123/GPU-Tuner-Nvidia/compare/v0.1.8...v0.2.0) · [中文说明](https://github.com/oscar666123/GPU-Tuner-Nvidia/blob/v0.2.0/README.zh-CN.md)
+          '@ | Set-Content release.md -Encoding utf8
+          gh release create v0.2.0 gpu-tuner.exe SHA256SUMS.txt --target $env:SOURCE_SHA --title "GPU Tuner v0.2.0" --notes-file release.md --latest
+          if ($LASTEXITCODE) { exit 1 }
+          $result = gh api repos/oscar666123/GPU-Tuner-Nvidia/releases/tags/v0.2.0 | ConvertFrom-Json
+          if ($LASTEXITCODE -or $result.draft -or $result.prerelease) { throw 'Release unavailable' }
+          foreach ($asset in 'gpu-tuner.exe','SHA256SUMS.txt') {
+            $published = $result.assets | Where-Object name -eq $asset
+            $digest = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($published.digest -ne "sha256:$digest") { throw "Digest mismatch for $asset" }
+            Write-Output "$asset $digest"
+          }
+          Write-Output $result.html_url
